@@ -1,0 +1,179 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Thu, 24 Dec 2026 13:48:37 +0000
+Subject: [PATCH] background: keep scaled wallpapers
+
+Each rotation scaled the full size wallpaper in the main loop, 35 % of the
+CPU time of a rotation on the PinePhone Pro. Keep the last sizes, and make
+a copy just large enough for both orientations in a thread.
+---
+ src/background-image.c | 104 +++++++++++++++++++++++++++++++++++++++++
+ src/background-image.h |   3 ++
+ src/background.c       |   4 +-
+ 3 files changed, 108 insertions(+), 3 deletions(-)
+
+diff --git a/src/background-image.c b/src/background-image.c
+index bec2e06..236d079 100644
+--- a/src/background-image.c
++++ b/src/background-image.c
+@@ -11,6 +11,7 @@
+ #include "phosh-config.h"
+ 
+ #include "background-image.h"
++#include "util.h"
+ 
+ #include <gtk/gtk.h>
+ #include <gio/gio.h>
+@@ -32,6 +33,9 @@ struct _PhoshBackgroundImage {
+ 
+   GFile             *file;
+   GdkPixbuf         *pixbuf;
++  GdkPixbuf         *reduced;
++  gboolean           reducing;
++  GPtrArray         *scaled;
+   GTimer            *load_timer;
+ };
+ 
+@@ -136,6 +140,8 @@ phosh_background_image_finalize (GObject *object)
+ 
+   g_clear_object (&self->file);
+   g_clear_object (&self->pixbuf);
++  g_clear_object (&self->reduced);
++  g_clear_pointer (&self->scaled, g_ptr_array_unref);
+   g_clear_pointer (&self->load_timer, g_timer_destroy);
+ 
+   G_OBJECT_CLASS (phosh_background_image_parent_class)->finalize (object);
+@@ -210,6 +216,104 @@ phosh_background_image_new_finish (GAsyncResult *res, GError **error)
+   return PHOSH_BACKGROUND_IMAGE (object);
+ }
+ 
++typedef struct {
++  GdkPixbuf *src;
++  int        size;
++} ReduceData;
++
++
++static void
++reduce_data_free (ReduceData *data)
++{
++  g_object_unref (data->src);
++  g_free (data);
++}
++
++
++static void
++reduce_thread (GTask *task, gpointer source, gpointer task_data, GCancellable *cancel)
++{
++  ReduceData *data = task_data;
++  int width = gdk_pixbuf_get_width (data->src), height = gdk_pixbuf_get_height (data->src);
++  double factor = data->size / (double) MIN (width, height);
++
++  g_task_return_pointer (task,
++                         gdk_pixbuf_scale_simple (data->src,
++                                                  MAX (1, (int) (width * factor + 0.5)),
++                                                  MAX (1, (int) (height * factor + 0.5)),
++                                                  GDK_INTERP_BILINEAR),
++                         g_object_unref);
++}
++
++
++static void
++on_reduced (GObject *source, GAsyncResult *res, gpointer unused)
++{
++  PhoshBackgroundImage *self = PHOSH_BACKGROUND_IMAGE (source);
++
++  self->reducing = FALSE;
++  g_clear_object (&self->reduced);
++  self->reduced = g_task_propagate_pointer (G_TASK (res), NULL);
++}
++
++
++/**
++ * phosh_background_image_get_scaled:
++ * @self: The background image
++ * @width: The width to cover
++ * @height: The height to cover
++ *
++ * Gets the image scaled and cropped to the given size. The last sizes are kept
++ * and a copy just large enough for both orientations is made in a thread, so
++ * that rotating the screen does not scale the full image in the main loop.
++ *
++ * Returns:(transfer full)(nullable): The pixbuf
++ */
++GdkPixbuf *
++phosh_background_image_get_scaled (PhoshBackgroundImage *self, int width, int height)
++{
++  GdkPixbuf *scaled, *src;
++  int need = MAX (width, height), have;
++
++  g_return_val_if_fail (PHOSH_IS_BACKGROUND_IMAGE (self), NULL);
++  g_return_val_if_fail (GDK_IS_PIXBUF (self->pixbuf), NULL);
++
++  if (!self->scaled)
++    self->scaled = g_ptr_array_new_with_free_func (g_object_unref);
++
++  for (guint i = 0; i < self->scaled->len; i++) {
++    scaled = g_ptr_array_index (self->scaled, i);
++    if (gdk_pixbuf_get_width (scaled) == width && gdk_pixbuf_get_height (scaled) == height)
++      return g_object_ref (scaled);
++  }
++
++  have = self->reduced ? MIN (gdk_pixbuf_get_width (self->reduced),
++                              gdk_pixbuf_get_height (self->reduced)) : 0;
++  src = have >= need ? self->reduced : self->pixbuf;
++  scaled = phosh_utils_pixbuf_scale_to_min (src, width, height);
++  if (!scaled)
++    return NULL;
++
++  if (self->scaled->len >= 6)
++    g_ptr_array_remove_index (self->scaled, 0);
++  g_ptr_array_add (self->scaled, g_object_ref (scaled));
++
++  if (have < need && !self->reducing &&
++      MIN (gdk_pixbuf_get_width (self->pixbuf), gdk_pixbuf_get_height (self->pixbuf)) > need) {
++    g_autoptr (GTask) task = g_task_new (self, NULL, on_reduced, NULL);
++    ReduceData *data = g_new0 (ReduceData, 1);
++
++    data->src = g_object_ref (self->pixbuf);
++    data->size = need;
++    self->reducing = TRUE;
++    g_task_set_task_data (task, data, (GDestroyNotify) reduce_data_free);
++    g_task_run_in_thread (task, reduce_thread);
++  }
++
++  return scaled;
++}
++
++
+ /**
+  * phosh_background_image_get_pixbuf:
+  * @self: The background image
+diff --git a/src/background-image.h b/src/background-image.h
+index 791acb7..8615980 100644
+--- a/src/background-image.h
++++ b/src/background-image.h
+@@ -25,6 +25,9 @@ void                      phosh_background_image_new                    (GFile
+                                                                          gpointer              user_data);
+ PhoshBackgroundImage     *phosh_background_image_new_finish             (GAsyncResult          *res,
+                                                                          GError               **error);
++GdkPixbuf                *phosh_background_image_get_scaled             (PhoshBackgroundImage *self,
++                                                                         int                   width,
++                                                                         int                   height);
+ GdkPixbuf                *phosh_background_image_get_pixbuf             (PhoshBackgroundImage *self);
+ GFile                    *phosh_background_image_get_file               (PhoshBackgroundImage *self);
+ 
+diff --git a/src/background.c b/src/background.c
+index dcb9f2e..35a1cb0 100644
+--- a/src/background.c
++++ b/src/background.c
+@@ -188,9 +188,7 @@ image_background (PhoshBackgroundImage    *image,
+     G_GNUC_FALLTHROUGH;
+   case G_DESKTOP_BACKGROUND_STYLE_ZOOM:
+   default:
+-    scaled_bg = phosh_utils_pixbuf_scale_to_min (phosh_background_image_get_pixbuf (image),
+-                                                 width,
+-                                                 height);
++    scaled_bg = phosh_background_image_get_scaled (image, width, height);
+     break;
+   }
+ 

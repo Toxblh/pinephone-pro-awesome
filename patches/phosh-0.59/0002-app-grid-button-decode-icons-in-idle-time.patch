@@ -1,0 +1,79 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Thu, 24 Dec 2026 13:48:37 +0000
+Subject: [PATCH] app-grid-button: decode icons in idle time
+
+GtkImage decodes its icon on the first draw, that is in the middle of the
+first scroll of the app list. Draw each icon once off screen when there is
+nothing else to do, one per main loop turn; the result stays in the widget.
+---
+ src/app-grid-button.c | 49 +++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 49 insertions(+)
+
+diff --git a/src/app-grid-button.c b/src/app-grid-button.c
+index c1f478f..c42c2fb 100644
+--- a/src/app-grid-button.c
++++ b/src/app-grid-button.c
+@@ -641,6 +641,53 @@ static GActionEntry entries[] =
+ };
+ 
+ 
++/* GtkImage decodes its icon on the first draw, that is in the middle of the first scroll.
++ * Draw it once off screen when there is nothing else to do: the result stays in the widget. */
++static GQueue icon_queue = G_QUEUE_INIT;
++static guint  icon_idle_id;
++
++
++static gboolean
++on_icon_idle (gpointer unused)
++{
++  GtkWidget *icon = g_queue_pop_head (&icon_queue);
++
++  if (icon) {
++    if (gtk_widget_get_mapped (icon)) {
++      int scale = gtk_widget_get_scale_factor (icon);
++      cairo_surface_t *surface;
++      cairo_t *cr;
++
++      surface = gdk_window_create_similar_image_surface (gtk_widget_get_window (icon),
++                                                         CAIRO_FORMAT_ARGB32,
++                                                         MAX (1, gtk_widget_get_allocated_width (icon)) * scale,
++                                                         MAX (1, gtk_widget_get_allocated_height (icon)) * scale,
++                                                         scale);
++      cr = cairo_create (surface);
++      gtk_widget_draw (icon, cr);
++      cairo_destroy (cr);
++      cairo_surface_destroy (surface);
++    }
++    g_object_unref (icon);
++  }
++
++  if (!g_queue_is_empty (&icon_queue))
++    return G_SOURCE_CONTINUE;
++
++  icon_idle_id = 0;
++  return G_SOURCE_REMOVE;
++}
++
++
++static void
++on_icon_map (GtkWidget *icon)
++{
++  g_queue_push_tail (&icon_queue, g_object_ref (icon));
++  if (!icon_idle_id)
++    icon_idle_id = g_idle_add_full (G_PRIORITY_LOW, on_icon_idle, NULL, NULL);
++}
++
++
+ static void
+ phosh_app_grid_button_init (PhoshAppGridButton *self)
+ {
+@@ -699,6 +746,8 @@ phosh_app_grid_button_init (PhoshAppGridButton *self)
+ 
+   gtk_widget_init_template (GTK_WIDGET (self));
+ 
++  g_signal_connect_after (priv->icon, "map", G_CALLBACK (on_icon_map), NULL);
++
+   gtk_popover_bind_model (GTK_POPOVER (priv->popover),
+                           G_MENU_MODEL (priv->menu),
+                           NULL);

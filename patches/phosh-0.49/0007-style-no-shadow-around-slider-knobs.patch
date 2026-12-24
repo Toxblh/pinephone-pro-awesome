@@ -1,0 +1,22 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Thu, 24 Dec 2026 13:48:37 +0000
+Subject: [PATCH] style: no shadow around slider knobs
+
+The blurred shadow was computed anew for every frame of the top panel.
+---
+ src/stylesheet/common.css | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/src/stylesheet/common.css b/src/stylesheet/common.css
+index 5290efc..9fd7652 100644
+--- a/src/stylesheet/common.css
++++ b/src/stylesheet/common.css
+@@ -1213,6 +1213,7 @@ scale trough > highlight {
+ }
+ 
+ scale trough slider {
++  box-shadow: none;
+   border-width: 1px;
+   border-style: solid;
+   border-color: shade(@phosh_fg_color, 0.9);

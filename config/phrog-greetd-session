@@ -1,0 +1,12 @@
+#!/bin/sh
+# Runs the phrog greeter and ends as soon as phrog has gone. gnome-session alone stays behind after the PIN is accepted,
+# and greetd waits its full 5 seconds for it before it starts the user's session.
+gnome-session --session=phrog & s=$!
+find_phrog(){ pgrep -o -x -u "$(id -u)" phrog; }
+i=0; while [ $i -lt 300 ] && kill -0 $s 2>/dev/null; do p=$(find_phrog) && break; sleep 0.1; i=$((i+1)); done
+[ -n "$p" ] || { wait $s; exit; }
+while [ -n "$p" ]; do
+  while kill -0 "$p" 2>/dev/null; do sleep 0.1; done
+  sleep 0.2; p=$(find_phrog)   # restarted after a crash: stay
+done
+kill $s 2>/dev/null; exit 0

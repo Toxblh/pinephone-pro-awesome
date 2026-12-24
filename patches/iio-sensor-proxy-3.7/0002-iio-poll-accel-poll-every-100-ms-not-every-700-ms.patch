@@ -1,0 +1,24 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Thu, 24 Dec 2026 13:48:38 +0000
+Subject: [PATCH] iio-poll-accel: poll every 100 ms, not every 700 ms
+
+The screen turned up to 0.7 s after the phone. Apply after the previous
+patch, which keeps short shakes from turning the screen.
+---
+ src/drv-iio-poll-accel.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/drv-iio-poll-accel.c b/src/drv-iio-poll-accel.c
+index 4bcc4ea..f44cc5c 100644
+--- a/src/drv-iio-poll-accel.c
++++ b/src/drv-iio-poll-accel.c
+@@ -87,7 +87,7 @@ iio_poll_accel_set_polling (SensorDevice *sensor_device,
+ 	}
+ 
+ 	if (state) {
+-		drv_data->timeout_id = g_timeout_add (700, poll_orientation, sensor_device);
++		drv_data->timeout_id = g_timeout_add (100, poll_orientation, sensor_device);
+ 		g_source_set_name_by_id (drv_data->timeout_id, "[iio_poll_accel_set_polling] poll_orientation");
+ 
+ 		poll_orientation (sensor_device);

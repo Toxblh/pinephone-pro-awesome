@@ -1,0 +1,23 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Thu, 24 Dec 2026 13:48:37 +0000
+Subject: [PATCH] lockscreen: let the arrow pulse 3 times, not 15
+
+Each pulse is 1.8 s of drawing at 60 fps, 27 s after every lock.
+---
+ src/stylesheet/common.css | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/stylesheet/common.css b/src/stylesheet/common.css
+index 271b8bb..c83ef97 100644
+--- a/src/stylesheet/common.css
++++ b/src/stylesheet/common.css
+@@ -514,7 +514,7 @@ phosh-lockscreen-bg {
+ .phosh-lockscreen-arrow {
+   transition: 400ms linear;
+   animation: pulsate 1.8s ease-out;
+-  animation-iteration-count: 8;
++  animation-iteration-count: 3;
+ }
+ 
+ .phosh-lockscreen-arrow + label {

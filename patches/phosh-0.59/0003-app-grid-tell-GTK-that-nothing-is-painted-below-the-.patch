@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Thu, 24 Dec 2026 13:48:37 +0000
+Subject: [PATCH] app-grid: tell GTK that nothing is painted below the grid
+
+Needs the GTK patch "viewport: copy the pixel cache"; harmless without it.
+---
+ src/app-grid.c | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/src/app-grid.c b/src/app-grid.c
+index a845710..ae3694e 100644
+--- a/src/app-grid.c
++++ b/src/app-grid.c
+@@ -427,10 +427,16 @@ phosh_app_grid_init (PhoshAppGrid *self)
+   PhoshAppGridPrivate *priv = phosh_app_grid_get_instance_private (self);
+   GtkSortListModel *sorted;
+   PhoshFavoriteListModel *favorites;
++  GtkWidget *viewport;
+   g_autoptr (GAction) action = NULL;
+ 
+   gtk_widget_init_template (GTK_WIDGET (self));
+ 
++  /* The grid and its parents have no background of their own, let a patched GTK copy instead of blend */
++  viewport = gtk_bin_get_child (GTK_BIN (priv->scrolled_window));
++  if (GTK_IS_VIEWPORT (viewport))
++    g_object_set_data (G_OBJECT (viewport), "gtk-viewport-nothing-below", GINT_TO_POINTER (TRUE));
++
+   favorites = phosh_favorite_list_model_get_default ();
+ 
+   gtk_flow_box_bind_model (GTK_FLOW_BOX (priv->favs),

@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Thu, 24 Dec 2026 13:48:36 +0000
+Subject: [PATCH] popover: do not position hidden popovers
+
+Every attached popover followed the scroll adjustment and the size of its
+parent, visible or not, with a linear search through all popovers of the
+window for each. A list of 100 buttons with a context menu paid that at
+every scroll step. Position the popover when it is shown instead.
+---
+ gtk/gtkpopover.c | 10 ++++++++++
+ gtk/gtkwindow.c  |  2 +-
+ 2 files changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/gtk/gtkpopover.c b/gtk/gtkpopover.c
+index b812e0e..57d23fd 100644
+--- a/gtk/gtkpopover.c
++++ b/gtk/gtkpopover.c
+@@ -1671,6 +1671,9 @@ gtk_popover_show (GtkWidget *widget)
+ 
+   priv->visible = TRUE;
+ 
++  /* The parent may have been scrolled or moved while we were hidden */
++  gtk_popover_update_position (GTK_POPOVER (widget));
++
+   GTK_WIDGET_CLASS (gtk_popover_parent_class)->show (widget);
+ 
+   if (priv->modal)
+@@ -1956,6 +1959,9 @@ _gtk_popover_parent_size_allocate (GtkWidget     *widget,
+                                    GtkAllocation *allocation,
+                                    GtkPopover    *popover)
+ {
++  if (!gtk_widget_get_visible (GTK_WIDGET (popover)))
++    return;
++
+   gtk_popover_update_position (popover);
+ }
+ 
+@@ -2004,6 +2010,10 @@ static void
+ adjustment_changed_cb (GtkAdjustment *adjustment,
+                        GtkPopover    *popover)
+ {
++  /* A hidden popover gets its position when it is shown (see gtk_popover_show) */
++  if (!gtk_widget_get_visible (GTK_WIDGET (popover)))
++    return;
++
+   gtk_popover_update_position (popover);
+ }
+ 
+diff --git a/gtk/gtkwindow.c b/gtk/gtkwindow.c
+index 552972f..1ab7d13 100644
+--- a/gtk/gtkwindow.c
++++ b/gtk/gtkwindow.c
+@@ -12633,7 +12633,7 @@ _gtk_window_set_popover_position (GtkWindow                   *window,
+     {
+       gtk_widget_queue_resize (popover);
+     }
+-  else if (need_move)
++  else if (need_move && data->window)
+     {
+       cairo_rectangle_int_t new_size;
+       popover_get_rect (data, window, &new_size);

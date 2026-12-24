@@ -1,0 +1,58 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Thu, 24 Dec 2026 13:48:37 +0000
+Subject: [PATCH] app-grid-button: attach the context menu only while it is
+ shown
+
+GTK repositions every attached popover on each scroll step, visible or not.
+---
+ src/app-grid-button.c | 25 +++++++++++++++++++++++++
+ 1 file changed, 25 insertions(+)
+
+diff --git a/src/app-grid-button.c b/src/app-grid-button.c
+index 3f0faae..c1f478f 100644
+--- a/src/app-grid-button.c
++++ b/src/app-grid-button.c
+@@ -183,10 +183,32 @@ context_menu (GtkWidget *widget,
+   g_menu_remove_all (priv->folders);
+   if (!priv->is_favorite && priv->folder_info == NULL)
+     populate_folders_menu (self);
++  gtk_popover_set_relative_to (GTK_POPOVER (priv->popover), GTK_WIDGET (self));
+   gtk_popover_popup (GTK_POPOVER (priv->popover));
+ }
+ 
+ 
++static gboolean
++detach_popover (gpointer data)
++{
++  GtkWidget *popover = GTK_WIDGET (data);
++
++  /* GTK repositions every attached popover on each scroll step, visible or not */
++  if (!gtk_widget_get_visible (popover))
++    gtk_popover_set_relative_to (GTK_POPOVER (popover), NULL);
++
++  return G_SOURCE_REMOVE;
++}
++
++
++static void
++on_popover_hidden (GtkWidget *popover)
++{
++  /* Not from within the signal: GTK is still taking the popover down */
++  g_idle_add_full (G_PRIORITY_DEFAULT_IDLE, detach_popover, g_object_ref (popover), g_object_unref);
++}
++
++
+ static void
+ on_right_pressed (GtkWidget *self, int n_press, double x, double y, GtkGesture *gesture)
+ {
+@@ -680,6 +702,9 @@ phosh_app_grid_button_init (PhoshAppGridButton *self)
+   gtk_popover_bind_model (GTK_POPOVER (priv->popover),
+                           G_MENU_MODEL (priv->menu),
+                           NULL);
++  gtk_widget_insert_action_group (priv->popover, "app-btn", G_ACTION_GROUP (priv->action_map));
++  gtk_popover_set_relative_to (GTK_POPOVER (priv->popover), NULL);
++  g_signal_connect (priv->popover, "hide", G_CALLBACK (on_popover_hidden), NULL);
+ }
+ 
+ 

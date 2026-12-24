@@ -1,0 +1,11 @@
+--- a/librsvg.spec
++++ b/librsvg.spec
+@@ -147,7 +147,7 @@
+ tar -cf %_sourcedir/%name-%version-cargo.tar .cargo/ vendor/}
+ 
+ %build
+-%meson \
++%meson -Ddebug=false \
+     %{subst_enable_meson_feature introspection introspection} \
+     %{subst_enable_meson_feature docs docs} \
+     %{subst_enable_meson_feature pixbuf_loader pixbuf-loader} \

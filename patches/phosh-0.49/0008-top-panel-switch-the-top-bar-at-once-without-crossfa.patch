@@ -1,0 +1,23 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Thu, 24 Dec 2026 13:48:37 +0000
+Subject: [PATCH] top-panel: switch the top bar at once, without crossfade
+
+The crossfade ran exactly when the panel starts and stops moving.
+---
+ src/ui/top-panel.ui | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/ui/top-panel.ui b/src/ui/top-panel.ui
+index 6b45844..76475ea 100644
+--- a/src/ui/top-panel.ui
++++ b/src/ui/top-panel.ui
+@@ -204,7 +204,7 @@
+         <child>
+           <object class="GtkStack" id="stack">
+             <property name="visible">1</property>
+-            <property name="transition-type">crossfade</property>
++            <property name="transition-type">none</property>
+             <child>
+               <object class="GtkBox" id="top_bar_bin">
+                 <property name="visible">1</property>

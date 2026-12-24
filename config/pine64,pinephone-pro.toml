@@ -1,0 +1,4 @@
+# /etc/eg25-manager/ : merged over the file in /usr/share/eg25-manager.
+# ModemManager needs about 22 s after waking; after the default 9 s the manager resets a healthy modem.
+[suspend]
+recovery_timeout = 30

@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Thu, 24 Dec 2026 13:48:38 +0000
+Subject: [PATCH] accel: a new orientation must be seen twice by fast drivers
+
+So that a shake does not turn the screen. Drivers that report less often
+than every 300 ms behave as before.
+---
+ src/iio-sensor-proxy.c | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/src/iio-sensor-proxy.c b/src/iio-sensor-proxy.c
+index 5f26d3d..779f1fe 100644
+--- a/src/iio-sensor-proxy.c
++++ b/src/iio-sensor-proxy.c
+@@ -54,6 +54,8 @@ typedef struct {
+ 
+ 	/* Accelerometer */
+ 	OrientationUp previous_orientation;
++	OrientationUp pending_orientation;
++	gint64 last_accel_time;
+ 	Tilt          previous_tilt;
+ 
+ 	/* Light */
+@@ -829,6 +831,7 @@ accel_changed_func (SensorDevice *sensor_device,
+ 	AccelReadings *readings = (AccelReadings *) readings_data;
+ 	OrientationUp orientation;
+ 	Tilt tilt;
++	gint64 now;
+ 
+ 	//FIXME handle errors
+ 	g_debug ("Accel sent by driver (quirk applied): %d, %d, %d (scale: %lf,%lf,%lf)",
+@@ -839,6 +842,19 @@ accel_changed_func (SensorDevice *sensor_device,
+ 					readings->accel_x, readings->accel_y, readings->accel_z,
+ 					readings->scale);
+ 
++	/* Fast drivers must see the same new orientation twice, so that a shake does not turn the screen */
++	now = g_get_monotonic_time ();
++	if (data->previous_orientation != ORIENTATION_UNDEFINED &&
++	    data->previous_orientation != orientation &&
++	    data->pending_orientation != orientation &&
++	    now - data->last_accel_time < 300 * 1000) {
++		data->pending_orientation = orientation;
++		orientation = data->previous_orientation;
++	} else {
++		data->pending_orientation = orientation;
++	}
++	data->last_accel_time = now;
++
+ 	if (data->previous_orientation != orientation) {
+ 		OrientationUp tmp;
+ 
