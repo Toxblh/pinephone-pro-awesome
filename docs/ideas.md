@@ -4,7 +4,7 @@
 |---|---|
 | Double tap to wake | the controller has it, see [double-tap-wake.md](double-tap-wake.md) |
 | Draw a letter or swipe on a dark screen: camera, torch | the family's guide lists swipes too, the same patch could report them |
-| Lift to wake | the motion sensor (MPU-6500) has wake on motion. Whether its interrupt can wake the phone from deep sleep is open |
+| Lift to wake | the motion sensor (MPU-6500) has wake on motion. It does wake the phone from deep sleep; the threshold is still to be found, see [double-tap-wake.md](double-tap-wake.md) |
 | Turn face down to silence | accelerometer and proximity are there, it is a matter of software; the Z axis has to be checked first |
 | Double press of the power key for the camera, volume keys for the torch | software only |
 | Screen off at the ear | works through the proximity sensor, better with the threshold of mainline |

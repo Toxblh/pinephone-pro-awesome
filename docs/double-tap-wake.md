@@ -37,8 +37,18 @@ Count to five after the screen has gone dark. `Gesture 0xcc` in the log is the c
 
 ## What is left for deep sleep
 
-- **Another TF-A.** Upstream sets `PMU_INPUT_CLAMP_EN` for sleep, which by the manual clamps the logic domain GPIO3 lives in. Whether the pin works without
-  it is a guess. To be tried from a separate SD card, not by flashing the phone.
+**Why the touch pin does not wake it.** The [RK3399 datasheet](https://rockchips.net/wp-content/uploads/2025/03/Rockchip-RK3399-Datasheet-V2.1-20200323.pdf)
+promises it for two groups of pins only: "GPIO0 and GPIO1 can be used to wakeup system from low-power mode". Those two live in the power controller's own domain.
+GPIO2-4 live in the logic domain, and the touch controller is on GPIO3. The power key and the motion sensor are on the right side of that line.
+The Samsung Chromebook Plus (gru-kevin), for which Rockchip wrote much of this sleep code, has its touch screen on the very same GPIO3_B5: its
+[device tree](https://github.com/torvalds/linux/blob/master/arch/arm64/boot/dts/rockchip/rk3399-gru-kevin.dts) marks the trackpad (GPIO1) as a wakeup source and the touch screen not.
+So this is the board's wiring, not a bug of the kernel or the touch controller.
+
+- **Another TF-A.** Not promised by the datasheet, but not ruled out. Upstream sets `PMU_INPUT_CLAMP_EN` for sleep ("clamp vd_logic when in power mode"),
+  still so in November 2026, and has no setting to leave it out. In the example log of
+  [Rockchip's own guide](https://github.com/mfkiwl/rk-open-docs/blob/master/TRUST/Rockchip_RK3399_Developer_Guide_System_Suspend_CN.md) for its closed firmware
+  the mode register is 0x1466bf51, where that bit is off, and on waking it prints the status of all five groups of pins. Whether a pin of GPIO3 wakes the phone
+  without the clamp is still a guess, and sleep may cost more. To be tried from a separate SD card, not by flashing the phone.
 - **The motion sensor.** The MPU-6500 is on GPIO1, like the power chip that does wake the phone, and the kernel already knows wake on motion
   (`events/in_accel_x|y|z_roc_rising_en` and `power/wakeup`). It does wake the phone from deep sleep.
   With a threshold of about 16 mg it did so within 2-8 s in four sleeps of four, probably from the sensor's own noise. At about 36 mg the phone slept through
