@@ -20,12 +20,11 @@ does the driver keep the chip on.
 **Known so far (24 December 2026)**
 
 - The phone sleeps and wakes with the controller in this mode; touch works afterwards and its configuration is unchanged.
-- Untouched, it slept through to the alarm in every test.
-- Can the pin (GPIO3_B5) wake the RK3399 from deep sleep? Other wake sources of this phone sit on GPIO0 and GPIO1. One test says yes, with the touch
-  interrupt as the cause, but the phone had been falling asleep for less than a second. To be repeated.
+- **The touch pin (GPIO3_B5) does not wake the RK3399 from deep sleep** with the firmware this phone has. The controller saw the double tap there, reported 0xCC
+  and pulled the line low, but the phone slept on until the alarm. The line still being low, listening for a level instead of an edge changed nothing.
+  An earlier test that seemed to say otherwise had caught the phone while it was still falling asleep.
 - The chip knows the gesture: in light sleep (s2idle) a double tap woke the phone and the chip reported 0xCC, without any change of its configuration.
 - While nobody touches it in this mode, the chip does not answer on I2C. That is no fault: after the gesture it answers at once.
-- Double tap out of deep sleep: the two halves work, both together are still to be tried.
 - Power: the datasheets of the GT1151 and GT917S say 0.8 mA. Not measured here.
 
 **Test.** As root, `cyc.sh MODE ANY SECONDS` sleeps once with an alarm as a way back, and writes what woke the phone to `log` beside it:
@@ -36,5 +35,11 @@ does the driver keep the chip on.
 
 Count to five after the screen has gone dark. `Gesture 0xcc` in the log is the chip's own double tap.
 
-If the pin turns out not to wake the phone, what is left is another TF-A (without `PMU_INPUT_CLAMP_EN`, a guess) or light sleep, which takes 1250 mW
-instead of 177 mW by [megi's measurements](https://xnux.eu/log/081.html).
+## What is left for deep sleep
+
+- **Another TF-A.** Upstream sets `PMU_INPUT_CLAMP_EN` for sleep, which by the manual clamps the logic domain GPIO3 lives in. Whether the pin works without
+  it is a guess. To be tried from a separate SD card, not by flashing the phone.
+- **The motion sensor.** The MPU-6500 is on GPIO1, like the power chip that does wake the phone, and the kernel already knows wake on motion
+  (`events/in_accel_x|y|z_roc_rising_en` and `power/wakeup`). One sleep ended after 6 s with no other source in sight. Being tried. In a pocket it would wake
+  the phone all the time.
+- **Light sleep** works today, but takes 1250 mW instead of 177 mW by [megi's measurements](https://xnux.eu/log/081.html).

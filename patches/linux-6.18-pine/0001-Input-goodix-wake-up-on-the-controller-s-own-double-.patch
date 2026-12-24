@@ -18,9 +18,9 @@ sent, any touch pulses the INT line. It tests the wake path alone.
 The configuration of the controller is never written.
 
 Status on the PinePhone Pro (GT1158): suspends and resumes in this mode,
-touch works afterwards. A touch woke it from deep suspend once, within a
-second of falling asleep. A double tap woke it from s2idle and was reported
-as 0xCC. Double tap from deep suspend is not confirmed yet.
+touch works afterwards. A double tap wakes it from s2idle and is reported
+as 0xCC. In deep suspend the controller sees the double tap as well, but
+its interrupt line, GPIO3_B5, does not wake the SoC.
 ---
  drivers/input/touchscreen/goodix.c | 120 +++++++++++++++++++++++++++++
  drivers/input/touchscreen/goodix.h |  12 +++
