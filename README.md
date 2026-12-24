@@ -12,7 +12,7 @@ parts help other phones too.
 | [phosh-0.59](patches/phosh-0.59) + [gtk-3.24.52](patches/gtk-3.24.52) | the same for newer versions | in use on a OnePlus 6T |
 | [librsvg-alt](patches/librsvg-alt) | ALT p11 ships librsvg without optimization: SVG icons about 10 times slower | in use |
 | [iio-sensor-proxy-3.7](patches/iio-sensor-proxy-3.7) | the screen notices a turn in about 0.1-0.2 s, not in up to 0.7 s | in use, gain not measured |
-| [linux 0001, 0002](patches/linux-6.18-pine) | double tap to wake by the touch controller itself, with the phone asleep | **experiment**, the double tap is not confirmed yet |
+| [linux 0001, 0002](patches/linux-6.18-pine) | double tap to wake by the touch controller itself, with the phone asleep | **experiment**: works from light sleep, from deep sleep not confirmed yet |
 | [linux 0003](patches/linux-6.18-pine) | front camera: a switch for the sensor's pixel filter, which smears detail in the dark | in use by [camera-ppp](https://github.com/Toxblh/camera-ppp) |
 | [linux 0004](patches/linux-6.18-pine) | rear camera: 60 frames a second | **experiment**, builds, never run on a phone |
 | [config](config) | see below | see below |

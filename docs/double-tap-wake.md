@@ -23,8 +23,9 @@ does the driver keep the chip on.
 - Untouched, it slept through to the alarm in every test.
 - Can the pin (GPIO3_B5) wake the RK3399 from deep sleep? Other wake sources of this phone sit on GPIO0 and GPIO1. One test says yes, with the touch
   interrupt as the cause, but the phone had been falling asleep for less than a second. To be repeated.
-- In gesture mode the chip does not answer on I2C while nobody touches it. It may be napping between scans, or this firmware may not know the mode. Open.
-- Does it report the double tap? Open.
+- The chip knows the gesture: in light sleep (s2idle) a double tap woke the phone and the chip reported 0xCC, without any change of its configuration.
+- While nobody touches it in this mode, the chip does not answer on I2C. That is no fault: after the gesture it answers at once.
+- Double tap out of deep sleep: the two halves work, both together are still to be tried.
 - Power: the datasheets of the GT1151 and GT917S say 0.8 mA. Not measured here.
 
 **Test.** As root, `cyc.sh MODE ANY SECONDS` sleeps once with an alarm as a way back, and writes what woke the phone to `log` beside it:

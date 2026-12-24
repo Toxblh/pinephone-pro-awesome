@@ -19,7 +19,8 @@ The configuration of the controller is never written.
 
 Status on the PinePhone Pro (GT1158): suspends and resumes in this mode,
 touch works afterwards. A touch woke it from deep suspend once, within a
-second of falling asleep. The double tap itself is not confirmed yet.
+second of falling asleep. A double tap woke it from s2idle and was reported
+as 0xCC. Double tap from deep suspend is not confirmed yet.
 ---
  drivers/input/touchscreen/goodix.c | 120 +++++++++++++++++++++++++++++
  drivers/input/touchscreen/goodix.h |  12 +++
