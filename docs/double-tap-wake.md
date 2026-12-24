@@ -40,6 +40,8 @@ Count to five after the screen has gone dark. `Gesture 0xcc` in the log is the c
 - **Another TF-A.** Upstream sets `PMU_INPUT_CLAMP_EN` for sleep, which by the manual clamps the logic domain GPIO3 lives in. Whether the pin works without
   it is a guess. To be tried from a separate SD card, not by flashing the phone.
 - **The motion sensor.** The MPU-6500 is on GPIO1, like the power chip that does wake the phone, and the kernel already knows wake on motion
-  (`events/in_accel_x|y|z_roc_rising_en` and `power/wakeup`). One sleep ended after 6 s with no other source in sight. Being tried. In a pocket it would wake
-  the phone all the time.
+  (`events/in_accel_x|y|z_roc_rising_en` and `power/wakeup`). It does wake the phone from deep sleep.
+  With a threshold of about 16 mg it did so within 2-8 s in four sleeps of four, probably from the sensor's own noise. At about 36 mg the phone slept through
+  40 s on a table three times, but woke early at other times, and no double tap was caught this way. More fit for waking when the phone is picked up. In a
+  pocket it would wake all the time.
 - **Light sleep** works today, but takes 1250 mW instead of 177 mW by [megi's measurements](https://xnux.eu/log/081.html).
