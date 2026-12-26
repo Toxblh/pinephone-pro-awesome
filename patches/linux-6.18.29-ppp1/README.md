@@ -1,6 +1,6 @@
 # Kernel 6.18.29-ppp1
 
-38 patches on ALT's `kernel-image-pine` 6.18.29-alt1 (touch, camera and Type-C drivers of megi's tree). `git am *.patch`, use `config`, build
+39 patches on ALT's `kernel-image-pine` 6.18.29-alt1 (touch, camera and Type-C drivers of megi's tree). `git am *.patch`, use `config`, build
 `Image modules dtbs`. ALT also ships two modules outside the kernel tree (`hantro-vpu`, `ov8858`); rebuild those against this kernel.
 [tools/kernel-ppp1/install.sh](../../tools/kernel-ppp1) adds it as a separate boot entry; `trial` boots it once and then goes back by itself.
 
@@ -12,7 +12,7 @@
 | 0007 | the lens driver has power only while the lens is out of its rest position | works; gain not measured |
 | 0009, 0017 | shorter panel start; the backlight steps are even to the eye | the panel starts without errors |
 | 0010-0015 | battery temperature is real, charging slows down in cold and heat, `charge_control_end_threshold` 70-100, 0 % when the cell is empty | readings are plausible; the limits themselves were not provoked |
-| 0016 | double tap in light sleep | not tested in this build |
+| 0016, 0039 | double tap, found by the touch controller itself, in light sleep and while the phone is awake with a dark screen. Switched by `double_tap_wake` of the I2C device (off by default); it follows the panel, so touch comes back with the picture whatever user space does | works by hand while awake (gesture 0xCC). 20 screen cycles, 3 deep and 2 light sleeps without a fault. Not from deep sleep, see [double-tap-wake](../../docs/double-tap-wake.md) |
 | 0020-0037 | USB-C, PD and DisplayPort start faster and do not give up | plain charger measured, the rest simulated, see below |
 | 0038 | the I2C clock comes back before the power chip's interrupt after sleep | 23 deep sleeps, 0 errors. Before: about 2000 failed reads at a wake, once followed by "nobody cared", after which the power chip had no interrupts until the next boot |
 

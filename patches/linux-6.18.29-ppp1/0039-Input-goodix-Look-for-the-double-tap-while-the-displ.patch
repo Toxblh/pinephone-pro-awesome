@@ -1,0 +1,491 @@
+From 1cf754d324732b05b7aaa61c0ded66acd8610de2 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sat, 26 Dec 2026 10:13:11 +0000
+Subject: [PATCH 39/39] Input: goodix: Look for the double tap while the
+ display is off
+
+Follow the panel (property "panel" in the device tree). When it goes off
+and /sys/bus/i2c/devices/.../double_tap_wake is 1, put the controller into
+its own gesture mode instead of scanning at full speed for touches nobody
+uses. A double tap is reported as KEY_WAKEUP. When the panel is prepared
+the controller is reset back into the normal mode at once, whatever user
+space does.
+
+The mode changes run on a freezable queue, so the display does not wait for
+the reset, and system sleep never meets a change half way. In s2idle the
+controller stays in the mode, in deep sleep it loses power as before.
+
+The default is off: user space has to ask for it.
+---
+ .../dts/rockchip/rk3399-pinephone-pro.dts     |   3 +-
+ drivers/input/touchscreen/goodix.c            | 285 +++++++++++++++---
+ drivers/input/touchscreen/goodix.h            |  11 +
+ 3 files changed, 264 insertions(+), 35 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/rockchip/rk3399-pinephone-pro.dts b/arch/arm64/boot/dts/rockchip/rk3399-pinephone-pro.dts
+index b63f66c56..2560f7faa 100644
+--- a/arch/arm64/boot/dts/rockchip/rk3399-pinephone-pro.dts
++++ b/arch/arm64/boot/dts/rockchip/rk3399-pinephone-pro.dts
+@@ -987,6 +987,7 @@ touchscreen@14 {
+ 		use-dt-irq-flags;
+ 		poweroff-in-suspend;
+ 		wakeup-source;
++		panel = <&panel>;
+ 	};
+ 
+ 	light-sensor@48 {
+@@ -1225,7 +1226,7 @@ &mipi_dsi {
+ 	#size-cells = <0>;
+ 	status = "okay";
+ 
+-	panel@0 {
++	panel: panel@0 {
+ 		compatible = "hannstar,hsd060bhw4", "himax,hx8394";
+ 		reg = <0>;
+ 		backlight = <&backlight>;
+diff --git a/drivers/input/touchscreen/goodix.c b/drivers/input/touchscreen/goodix.c
+index 33835cb2d..f95f5b841 100644
+--- a/drivers/input/touchscreen/goodix.c
++++ b/drivers/input/touchscreen/goodix.c
+@@ -26,6 +26,9 @@
+ #include <linux/debugfs.h>
+ #include <linux/pm_wakeup.h>
+ #include <linux/suspend.h>
++#include <linux/workqueue.h>
++#include <linux/devm-helpers.h>
++#include <linux/input/mt.h>
+ #include "goodix.h"
+ 
+ #define GOODIX_GPIO_INT_NAME		"irq"
+@@ -510,6 +513,53 @@ static void goodix_ts_work_i2c_poll(struct input_dev *input)
+ 	goodix_i2c_write_u8(ts->client, GOODIX_READ_COOR_ADDR, 0);
+ }
+ 
++static void goodix_report_wakeup(struct goodix_ts_data *ts)
++{
++	input_report_key(ts->input_dev, KEY_WAKEUP, 1);
++	input_sync(ts->input_dev);
++	input_report_key(ts->input_dev, KEY_WAKEUP, 0);
++	input_sync(ts->input_dev);
++}
++
++static u8 goodix_read_gesture(struct goodix_ts_data *ts)
++{
++	struct device *dev = &ts->client->dev;
++	u16 reg = ts->chip == &gt1x_chip_data ? GOODIX_GT1X_REG_GESTURE :
++						GOODIX_GT9X_REG_GESTURE;
++	u8 gesture = 0;
++	int error, try;
++
++	/* The controller naps between scans in gesture mode and NAKs then */
++	for (try = 0; try < 20; try++) {
++		error = goodix_i2c_read(ts->client, reg, &gesture, 1);
++		if (!error)
++			break;
++		usleep_range(5000, 6000);
++	}
++	if (error)
++		dev_warn(dev, "Failed to read gesture: %d\n", error);
++	else
++		dev_dbg(dev, "Gesture 0x%02x, try %d\n", gesture, try);
++
++	return error ? 0 : gesture;
++}
++
++/* The display is off but the system is awake */
++static void goodix_report_gesture(struct goodix_ts_data *ts)
++{
++	u8 gesture = goodix_read_gesture(ts);
++
++	/* Without this the controller doesn't look for the next one */
++	goodix_i2c_write_u8(ts->client, ts->chip == &gt1x_chip_data ?
++					GOODIX_GT1X_REG_GESTURE :
++					GOODIX_GT9X_REG_GESTURE, 0);
++
++	if (gesture == GOODIX_GESTURE_DOUBLE_TAP) {
++		pm_wakeup_dev_event(&ts->client->dev, 1000, false);
++		goodix_report_wakeup(ts);
++	}
++}
++
+ /**
+  * goodix_ts_irq_handler - The IRQ handler
+  *
+@@ -520,12 +570,16 @@ static irqreturn_t goodix_ts_irq_handler(int irq, void *dev_id)
+ {
+ 	struct goodix_ts_data *ts = dev_id;
+ 
+-	/*
+-	 * The I2C adapter may still be suspended here, goodix_resume() reads
+-	 * the gesture. Only make sure that a suspend in progress is aborted.
+-	 */
+ 	if (READ_ONCE(ts->gesture_mode)) {
+-		pm_wakeup_hard_event(&ts->client->dev);
++		/*
++		 * The I2C adapter may still be suspended here, goodix_resume()
++		 * reads the gesture. Only make sure that a suspend in progress
++		 * is aborted.
++		 */
++		if (READ_ONCE(ts->suspended))
++			pm_wakeup_hard_event(&ts->client->dev);
++		else
++			goodix_report_gesture(ts);
+ 		return IRQ_HANDLED;
+ 	}
+ 
+@@ -1149,6 +1203,8 @@ static int goodix_i2c_test(struct i2c_client *client)
+ 	return error;
+ }
+ 
++static int goodix_follow_panel(struct goodix_ts_data *ts);
++
+ /**
+  * goodix_configure_dev - Finish device initialization
+  *
+@@ -1195,7 +1251,8 @@ static int goodix_configure_dev(struct goodix_ts_data *ts)
+ 		input_set_capability(ts->input_dev, EV_KEY, ts->keymap[i]);
+ 	}
+ 
+-	if (device_can_wakeup(&ts->client->dev))
++	if (device_can_wakeup(&ts->client->dev) ||
++	    drm_is_panel_follower(&ts->client->dev))
+ 		input_set_capability(ts->input_dev, EV_KEY, KEY_WAKEUP);
+ 
+ 	input_set_capability(ts->input_dev, EV_ABS, ABS_MT_POSITION_X);
+@@ -1291,7 +1348,7 @@ static int goodix_configure_dev(struct goodix_ts_data *ts)
+ 		return error;
+ 	}
+ 
+-	return 0;
++	return goodix_follow_panel(ts);
+ }
+ 
+ /**
+@@ -1361,6 +1418,7 @@ static int goodix_ts_probe(struct i2c_client *client)
+ 	ts->client = client;
+ 	i2c_set_clientdata(client, ts);
+ 	init_completion(&ts->firmware_loading_complete);
++	mutex_init(&ts->mode_mutex);
+ 	ts->contact_size = GOODIX_CONTACT_SIZE;
+ 	ts->poweroff_in_suspend = of_property_read_bool(np, "poweroff-in-suspend");
+ 
+@@ -1460,6 +1518,7 @@ static void goodix_ts_remove(struct i2c_client *client)
+ 	if (ts->load_cfg_from_disk)
+ 		wait_for_completion(&ts->firmware_loading_complete);
+ 
++	WRITE_ONCE(ts->double_tap_wake, false);
+         debugfs_remove(ts->debug_root);
+ }
+ 
+@@ -1516,25 +1575,10 @@ static int goodix_suspend_gesture(struct goodix_ts_data *ts)
+ 	return error;
+ }
+ 
+-static int goodix_resume_gesture(struct goodix_ts_data *ts)
++/* Must be called with mode_mutex held */
++static int goodix_leave_gesture_mode(struct goodix_ts_data *ts)
+ {
+-	struct device *dev = &ts->client->dev;
+-	u16 reg = ts->chip == &gt1x_chip_data ? GOODIX_GT1X_REG_GESTURE :
+-						GOODIX_GT9X_REG_GESTURE;
+-	u8 gesture = 0;
+-	int error, try;
+-
+-	/* The controller naps between scans in gesture mode and NAKs then */
+-	for (try = 0; try < 20; try++) {
+-		error = goodix_i2c_read(ts->client, reg, &gesture, 1);
+-		if (!error)
+-			break;
+-		usleep_range(5000, 6000);
+-	}
+-	if (error)
+-		dev_warn(dev, "Failed to read gesture: %d\n", error);
+-	else
+-		dev_dbg(dev, "Gesture 0x%02x, try %d\n", gesture, try);
++	int error;
+ 
+ 	/* The IRQ pin is used as output in the reset sequence */
+ 	goodix_free_irq(ts);
+@@ -1542,23 +1586,164 @@ static int goodix_resume_gesture(struct goodix_ts_data *ts)
+ 
+ 	/* This also clears the gesture and reloads the config from flash */
+ 	error = goodix_reset(ts);
++	if (error)
++		dev_err(&ts->client->dev, "Controller reset failed: %d\n", error);
++
++	return goodix_request_irq(ts) ?: error;
++}
++
++static int goodix_resume_gesture(struct goodix_ts_data *ts)
++{
++	u8 gesture = goodix_read_gesture(ts);
++	int error;
++
++	error = goodix_leave_gesture_mode(ts);
+ 	if (error)
+ 		return error;
+ 
+-	error = goodix_request_irq(ts);
++	if (!wake_on_any_touch && gesture == GOODIX_GESTURE_DOUBLE_TAP)
++		goodix_report_wakeup(ts);
++
++	return 0;
++}
++
++static bool goodix_can_do_gestures(struct goodix_ts_data *ts)
++{
++	return ts->client->irq && ts->gpiod_rst &&
++	       ts->irq_pin_access_method != IRQ_PIN_ACCESS_NONE;
++}
++
++static void goodix_release_contacts(struct goodix_ts_data *ts)
++{
++	int i;
++
++	for (i = 0; i < ts->max_touch_num; i++) {
++		input_mt_slot(ts->input_dev, i);
++		input_mt_report_slot_inactive(ts->input_dev);
++	}
++	input_mt_sync_frame(ts->input_dev);
++	input_sync(ts->input_dev);
++}
++
++/*
++ * Look for the double tap while the display is off and the system is awake.
++ * A mode change takes some 100 ms, the display must not wait for that. The queue is frozen during system sleep.
++ */
++static void goodix_mode_work(struct work_struct *work)
++{
++	struct goodix_ts_data *ts =
++		container_of(work, struct goodix_ts_data, mode_work);
++	bool gesture;
++	int error;
++
++	guard(mutex)(&ts->mode_mutex);
++
++	gesture = READ_ONCE(ts->double_tap_wake) && READ_ONCE(ts->display_off);
++	if (gesture == ts->gesture_mode)
++		return;
++
++	if (!gesture) {
++		goodix_leave_gesture_mode(ts);
++		return;
++	}
++
++	goodix_save_bak_ref(ts);
++	WRITE_ONCE(ts->gesture_mode, true);
++	synchronize_irq(ts->client->irq);
++	goodix_release_contacts(ts);
++
++	error = goodix_enter_gesture_mode(ts);
++	if (error) {
++		dev_warn(&ts->client->dev,
++			 "Failed to enter gesture mode: %d\n", error);
++		goodix_leave_gesture_mode(ts);
++	}
++}
++
++static int goodix_panel_prepared(struct drm_panel_follower *follower)
++{
++	struct goodix_ts_data *ts =
++		container_of(follower, struct goodix_ts_data, panel_follower);
++
++	WRITE_ONCE(ts->display_off, false);
++	queue_work(system_freezable_wq, &ts->mode_work);
++	return 0;
++}
++
++static int goodix_panel_unpreparing(struct drm_panel_follower *follower)
++{
++	struct goodix_ts_data *ts =
++		container_of(follower, struct goodix_ts_data, panel_follower);
++
++	WRITE_ONCE(ts->display_off, true);
++	queue_work(system_freezable_wq, &ts->mode_work);
++	return 0;
++}
++
++static const struct drm_panel_follower_funcs goodix_panel_follower_funcs = {
++	.panel_prepared = goodix_panel_prepared,
++	.panel_unpreparing = goodix_panel_unpreparing,
++};
++
++/* Without a panel to follow there is no double tap while the system is awake */
++static int goodix_follow_panel(struct goodix_ts_data *ts)
++{
++	struct device *dev = &ts->client->dev;
++	int error;
++
++	if (!drm_is_panel_follower(dev) || !goodix_can_do_gestures(ts))
++		return 0;
++
++	error = devm_work_autocancel(dev, &ts->mode_work, goodix_mode_work);
+ 	if (error)
+ 		return error;
+ 
+-	if (!wake_on_any_touch && gesture == GOODIX_GESTURE_DOUBLE_TAP) {
+-		input_report_key(ts->input_dev, KEY_WAKEUP, 1);
+-		input_sync(ts->input_dev);
+-		input_report_key(ts->input_dev, KEY_WAKEUP, 0);
+-		input_sync(ts->input_dev);
++	ts->panel_follower.funcs = &goodix_panel_follower_funcs;
++	error = devm_drm_panel_add_follower(dev, &ts->panel_follower);
++	if (error) {
++		dev_warn(dev, "Can't follow the panel: %d\n", error);
++		return 0;
+ 	}
+ 
++	ts->follows_panel = true;
+ 	return 0;
+ }
+ 
++static ssize_t double_tap_wake_show(struct device *dev,
++				    struct device_attribute *attr, char *buf)
++{
++	struct goodix_ts_data *ts = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%d\n", READ_ONCE(ts->double_tap_wake));
++}
++
++static ssize_t double_tap_wake_store(struct device *dev,
++				     struct device_attribute *attr,
++				     const char *buf, size_t count)
++{
++	struct goodix_ts_data *ts = dev_get_drvdata(dev);
++	bool enable;
++	int error;
++
++	error = kstrtobool(buf, &enable);
++	if (error)
++		return error;
++
++	if (!READ_ONCE(ts->follows_panel))
++		return -EOPNOTSUPP;
++
++	WRITE_ONCE(ts->double_tap_wake, enable);
++	queue_work(system_freezable_wq, &ts->mode_work);
++	return count;
++}
++static DEVICE_ATTR_RW(double_tap_wake);
++
++static struct attribute *goodix_attrs[] = {
++	&dev_attr_double_tap_wake.attr,
++	NULL
++};
++ATTRIBUTE_GROUPS(goodix);
++
+ static int goodix_suspend(struct device *dev)
+ {
+ 	struct i2c_client *client = to_i2c_client(dev);
+@@ -1568,21 +1753,35 @@ static int goodix_suspend(struct device *dev)
+ 	if (ts->load_cfg_from_disk)
+ 		wait_for_completion(&ts->firmware_loading_complete);
+ 
++	/* The queue is frozen, so nobody but us changes the mode from now on */
++	guard(mutex)(&ts->mode_mutex);
++
+ 	/*
+ 	 * A deeper state may cut the power of the controller, and its interrupt
+ 	 * may not work there. Then looking for gestures is only a waste.
+ 	 */
+ 	if (pm_suspend_target_state == PM_SUSPEND_TO_IDLE &&
+-	    device_may_wakeup(dev) && ts->client->irq && ts->gpiod_rst &&
+-	    ts->irq_pin_access_method != IRQ_PIN_ACCESS_NONE) {
++	    device_may_wakeup(dev) && goodix_can_do_gestures(ts)) {
++		WRITE_ONCE(ts->suspended, true);
++		if (ts->gesture_mode)
++			return 0;
++
+ 		error = goodix_suspend_gesture(ts);
+ 		if (!error)
+ 			return 0;
++		WRITE_ONCE(ts->suspended, false);
+ 		dev_warn(dev, "Failed to enter gesture mode: %d\n", error);
+ 	}
+ 
++	if (ts->gesture_mode && !ts->poweroff_in_suspend) {
++		error = goodix_leave_gesture_mode(ts);
++		if (error)
++			return error;
++	}
++
+ 	if (ts->poweroff_in_suspend) {
+ 		goodix_free_irq(ts);
++		WRITE_ONCE(ts->gesture_mode, false);
+ 		goodix_irq_direction_output(ts, 0);
+ 		gpiod_direction_output(ts->gpiod_rst, 0);
+ 		regulator_disable(ts->avdd28);
+@@ -1628,7 +1827,7 @@ static int goodix_suspend(struct device *dev)
+ 	return 0;
+ }
+ 
+-static int goodix_resume(struct device *dev)
++static int __goodix_resume(struct device *dev)
+ {
+ 	struct i2c_client *client = to_i2c_client(dev);
+ 	struct goodix_ts_data *ts = i2c_get_clientdata(client);
+@@ -1707,6 +1906,23 @@ static int goodix_resume(struct device *dev)
+ 	return 0;
+ }
+ 
++static int goodix_resume(struct device *dev)
++{
++	struct goodix_ts_data *ts = i2c_get_clientdata(to_i2c_client(dev));
++	int error;
++
++	guard(mutex)(&ts->mode_mutex);
++
++	error = __goodix_resume(dev);
++	WRITE_ONCE(ts->suspended, false);
++
++	/* The display may stay off, then look for the double tap again */
++	if (ts->follows_panel)
++		queue_work(system_freezable_wq, &ts->mode_work);
++
++	return error;
++}
++
+ static DEFINE_SIMPLE_DEV_PM_OPS(goodix_pm_ops, goodix_suspend, goodix_resume);
+ 
+ static const struct i2c_device_id goodix_ts_id[] = {
+@@ -1752,6 +1968,7 @@ static struct i2c_driver goodix_ts_driver = {
+ 	.remove = goodix_ts_remove,
+ 	.id_table = goodix_ts_id,
+ 	.driver = {
++		.dev_groups = goodix_groups,
+ 		.name = "Goodix-TS",
+ 		.acpi_match_table = ACPI_PTR(goodix_acpi_match),
+ 		.of_match_table = of_match_ptr(goodix_of_match),
+diff --git a/drivers/input/touchscreen/goodix.h b/drivers/input/touchscreen/goodix.h
+index f201124c0..3425d1a56 100644
+--- a/drivers/input/touchscreen/goodix.h
++++ b/drivers/input/touchscreen/goodix.h
+@@ -7,7 +7,10 @@
+ #include <linux/input.h>
+ #include <linux/input/mt.h>
+ #include <linux/input/touchscreen.h>
++#include <linux/mutex.h>
+ #include <linux/regulator/consumer.h>
++#include <linux/workqueue.h>
++#include <drm/drm_panel.h>
+ 
+ /* Register defines */
+ #define GOODIX_REG_MISCTL_DSP_CTL		0x4010
+@@ -118,6 +121,14 @@ struct goodix_ts_data {
+         struct dentry *debug_root;
+         bool poweroff_in_suspend;
+ 	bool gesture_mode;
++	bool suspended;
++	/* Double tap while the display is off and the system is awake */
++	struct drm_panel_follower panel_follower;
++	struct work_struct mode_work;
++	struct mutex mode_mutex;	/* Serializes changes of gesture_mode */
++	bool follows_panel;
++	bool display_off;
++	bool double_tap_wake;
+ };
+ 
+ int goodix_i2c_read(struct i2c_client *client, u16 reg, u8 *buf, int len);
+-- 
+2.50.1
+

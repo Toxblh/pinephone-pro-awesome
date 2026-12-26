@@ -1,0 +1,169 @@
+From 81c7c621fecaacc060f774e70115ab0ce04f2dde Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sat, 26 Dec 2026 10:13:14 +0000
+Subject: [PATCH] screen-saver-manager: Arm the double tap of the touch
+ controller
+
+The controller looks for the gesture on its own while the display is off, see
+double_tap_wake of the goodix driver. It arrives as wakeup key.
+---
+ data/phosh-super.gschema.xml |  8 +++++
+ src/screen-saver-manager.c   | 63 ++++++++++++++++++++++++++++++++++++
+ src/util.c                   |  3 +-
+ 3 files changed, 73 insertions(+), 1 deletion(-)
+
+diff --git a/data/phosh-super.gschema.xml b/data/phosh-super.gschema.xml
+index 742c773..1e5081a 100644
+--- a/data/phosh-super.gschema.xml
++++ b/data/phosh-super.gschema.xml
+@@ -20,5 +20,13 @@
+         Empty: a double press does nothing special.
+       </description>
+     </key>
++    <key name="double-tap-wake" type="b">
++      <default>true</default>
++      <summary>Wake the screen with a double tap</summary>
++      <description>
++        The touch controller itself looks for the double tap while the
++        screen is dark. Works as long as the phone is not in deep sleep.
++      </description>
++    </key>
+   </schema>
+ </schemalist>
+diff --git a/src/screen-saver-manager.c b/src/screen-saver-manager.c
+index c969b51..3194e75 100644
+--- a/src/screen-saver-manager.c
++++ b/src/screen-saver-manager.c
+@@ -19,10 +19,15 @@
+ #include "util.h"
+ 
+ #include <glib/gstdio.h>
++#include <glib-unix.h>
+ #include <gio/gdesktopappinfo.h>
+ #include <gio/gunixfdlist.h>
+ #include <gmobile.h>
+ 
++#include <errno.h>
++#include <fcntl.h>
++#include <unistd.h>
++
+ #define LONG_PRESS_TIMEOUT 1 /* seconds */
+ 
+ /* Second press of the power key within that time counts as double press */
+@@ -31,6 +36,10 @@
+ /* Exists while the system is only awake to fetch messages */
+ #define QUIET_WAKEUP_FILE "/run/ppp-doze/quiet"
+ 
++/* Touch controllers that look for the double tap on their own while the display is off */
++#define DOUBLE_TAP_WAKE_DRIVER_DIR "/sys/bus/i2c/drivers/Goodix-TS"
++#define DOUBLE_TAP_WAKE_ATTR "double_tap_wake"
++
+ /**
+  * PhoshScreenSaverManager:
+  *
+@@ -95,6 +104,7 @@ typedef struct _PhoshScreenSaverManager
+   gboolean ignore_release;
+   guint    double_press_lock_id;
+   char    *pending_app;          /* to open after unlock */
++  int      double_tap_wake;      /* what the touch controller was told last, -1: nothing yet */
+ 
+   GSettings *settings;
+   gboolean lock_enabled;
+@@ -233,6 +243,50 @@ on_long_press (gpointer data)
+ }
+ 
+ 
++/* Tell the touch controller whether to look for the double tap while the display is off. The
++ * driver enters that mode once the panel is off and leaves it when the panel turns on, so touch
++ * works even if we don't get to disarm it. The double tap arrives as wakeup key and hence unblanks
++ * like any other key. */
++static void
++update_double_tap_wake (PhoshScreenSaverManager *self)
++{
++  g_autoptr (GDir) dir = NULL;
++  const char *name;
++  gboolean enable;
++
++  if (!self->super_settings)
++    return;
++
++  enable = self->active && g_settings_get_boolean (self->super_settings, "double-tap-wake");
++  if (enable == self->double_tap_wake)
++    return;
++  self->double_tap_wake = enable;
++
++  dir = g_dir_open (DOUBLE_TAP_WAKE_DRIVER_DIR, 0, NULL);
++  if (!dir)
++    return;
++
++  while ((name = g_dir_read_name (dir))) {
++    g_autofree char *path = g_build_filename (DOUBLE_TAP_WAKE_DRIVER_DIR,
++                                              name,
++                                              DOUBLE_TAP_WAKE_ATTR,
++                                              NULL);
++    g_autofd int fd = open (path, O_WRONLY | O_CLOEXEC);
++
++    if (fd < 0) {
++      if (errno != ENOENT && errno != ENOTDIR)
++        g_warning ("Can't open %s: %s", path, g_strerror (errno));
++      continue;
++    }
++
++    if (write (fd, enable ? "1" : "0", 1) != 1)
++      g_warning ("Can't set %s: %s", path, g_strerror (errno));
++    else
++      g_debug ("Double tap to wake: %d", enable);
++  }
++}
++
++
+ static void
+ launch_app (const char *app_id)
+ {
+@@ -959,6 +1013,7 @@ on_primary_monitor_power_mode_changed (PhoshScreenSaverManager *self,
+     g_object_notify_by_pspec(G_OBJECT (self), props[PROP_ACTIVE]);
+     notify_active_changed (self);
+   }
++  update_double_tap_wake (self);
+ 
+   if (active) {
+     /* The user lost interest */
+@@ -1065,6 +1120,13 @@ phosh_screen_saver_manager_constructed (GObject *object)
+   g_settings_bind (self->settings, "lock-delay", self, "lock-delay", G_SETTINGS_BIND_GET);
+ 
+   self->super_settings = phosh_util_get_super_settings ();
++  if (self->super_settings) {
++    g_signal_connect_object (self->super_settings,
++                             "changed::double-tap-wake",
++                             G_CALLBACK (update_double_tap_wake),
++                             self,
++                             G_CONNECT_SWAPPED);
++  }
+   add_keybindings (self);
+ 
+   self->presence = phosh_session_presence_get_default_failable ();
+@@ -1155,6 +1217,7 @@ phosh_screen_saver_manager_init (PhoshScreenSaverManager *self)
+   self->cancel = g_cancellable_new ();
+   self->inhibit_suspend_fd = -1;
+   self->inhibit_pwr_btn_fd = -1;
++  self->double_tap_wake = -1;
+ 
+   g_action_map_add_action_entries (G_ACTION_MAP (phosh_shell_get_default ()),
+                                    entries,
+diff --git a/src/util.c b/src/util.c
+index 9dcdb43..f275d35 100644
+--- a/src/util.c
++++ b/src/util.c
+@@ -1046,7 +1046,8 @@ phosh_util_get_super_settings (void)
+   schema = g_settings_schema_source_lookup (source, SUPER_SCHEMA_ID, FALSE);
+   if (!schema ||
+       !g_settings_schema_has_key (schema, "pin-length") ||
+-      !g_settings_schema_has_key (schema, "power-double-press-app")) {
++      !g_settings_schema_has_key (schema, "power-double-press-app") ||
++      !g_settings_schema_has_key (schema, "double-tap-wake")) {
+     g_warning ("No usable schema '%s' in %s", SUPER_SCHEMA_ID, PHOSH_SUPER_SCHEMA_DIR);
+     return NULL;
+   }
+-- 
+2.50.1
+

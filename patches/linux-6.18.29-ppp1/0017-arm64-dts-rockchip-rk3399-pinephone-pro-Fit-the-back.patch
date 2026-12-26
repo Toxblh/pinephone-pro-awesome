@@ -1,7 +1,7 @@
 From e907093644726f9ccf85e9df116bc4f70984feee Mon Sep 17 00:00:00 2001
 From: Anton Palgunov <toxblh@gmail.com>
 Date: Sat, 26 Dec 2026 03:45:32 +0000
-Subject: [PATCH 17/38] arm64: dts: rockchip: rk3399-pinephone-pro: Fit the
+Subject: [PATCH 17/39] arm64: dts: rockchip: rk3399-pinephone-pro: Fit the
  backlight to the eye
 
 The brightness levels are 100 equal steps of the LED current. The eye does

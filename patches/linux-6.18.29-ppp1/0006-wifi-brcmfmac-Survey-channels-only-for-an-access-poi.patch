@@ -1,7 +1,7 @@
 From c4a9f36f752db784ddbaeea7001bf86990345f46 Mon Sep 17 00:00:00 2001
 From: Anton Palgunov <toxblh@gmail.com>
 Date: Sat, 26 Dec 2026 03:37:34 +0000
-Subject: [PATCH 06/38] wifi: brcmfmac: Survey channels only for an access
+Subject: [PATCH 06/39] wifi: brcmfmac: Survey channels only for an access
  point
 
 wpa_supplicant asks for a channel survey after each scan. The driver then

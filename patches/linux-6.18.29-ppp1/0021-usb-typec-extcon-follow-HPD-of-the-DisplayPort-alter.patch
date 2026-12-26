@@ -1,7 +1,7 @@
 From 5c121aa914dc3d509878ae0b6fa34a3dc5620c50 Mon Sep 17 00:00:00 2001
 From: Anton Palgunov <toxblh@gmail.com>
 Date: Sat, 26 Dec 2026 03:36:29 +0000
-Subject: [PATCH 21/38] usb: typec: extcon: follow HPD of the DisplayPort
+Subject: [PATCH 21/39] usb: typec: extcon: follow HPD of the DisplayPort
  alternate mode
 
 EXTCON_DISP_DP goes to 1 as soon as the partner accepts a DP pin

@@ -9,6 +9,7 @@ For ALT p11: phoc and phosh 0.49.0-alt2, gnome-settings-daemon 48.1-alt1. `phosh
 | phosh 0004 | a tap on the notification of a screenshot opens it |
 | phosh 0006, 0007 | with `pin-length` set, the PIN is checked at its last digit; input is accepted sooner after a wrong PIN |
 | phosh 0009 | power key twice within 400 ms opens an app; on a locked phone the PIN comes first |
+| phosh 0010 | double tap wakes the dark screen, until deep sleep. phosh switches it on when the screen goes dark; the touch controller does the work. Needs kernel [ppp1](../linux-6.18.29-ppp1). Off: `double-tap-wake false` |
 | gsd 0001 | the light sensor does not end the dimming before the screen goes off |
 | gsd 0002 + phosh 0008 | the screen stays dark when only the clock woke the phone (`DOZE` in [ppp-power](../../power)) |
 | `theme/custom.json` | feedbackd theme with short vibrations |

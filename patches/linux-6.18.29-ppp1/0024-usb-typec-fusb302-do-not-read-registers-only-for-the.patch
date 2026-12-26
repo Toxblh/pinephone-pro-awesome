@@ -1,7 +1,7 @@
 From 6c045fc6d020b80861e91fba7573842d4ec0d847 Mon Sep 17 00:00:00 2001
 From: Anton Palgunov <toxblh@gmail.com>
 Date: Sat, 26 Dec 2026 04:11:28 +0000
-Subject: [PATCH 24/38] usb: typec: fusb302: do not read registers only for the
+Subject: [PATCH 24/39] usb: typec: fusb302: do not read registers only for the
  log
 
 Each interrupt reads seven registers to print the state of the chip, and

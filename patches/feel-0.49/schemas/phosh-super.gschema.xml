@@ -20,5 +20,13 @@
         Empty: a double press does nothing special.
       </description>
     </key>
+    <key name="double-tap-wake" type="b">
+      <default>true</default>
+      <summary>Wake the screen with a double tap</summary>
+      <description>
+        The touch controller itself looks for the double tap while the
+        screen is dark. Works as long as the phone is not in deep sleep.
+      </description>
+    </key>
   </schema>
 </schemalist>

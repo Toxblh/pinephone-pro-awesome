@@ -1,7 +1,7 @@
 From 7d152fbb57c7bdd9e48cf3544d86f0535431b543 Mon Sep 17 00:00:00 2001
 From: Anton Palgunov <toxblh@gmail.com>
 Date: Sat, 26 Dec 2026 04:11:31 +0000
-Subject: [PATCH 27/38] usb: typec: fusb302: really use two retries for PD 3.0
+Subject: [PATCH 27/39] usb: typec: fusb302: really use two retries for PD 3.0
 
 The retry count is written with fusb302_i2c_set_bits(), which cannot clear
 a bit. tcpm_init() sets 3 (binary 11), so the later 2 (binary 10) changes

@@ -1,7 +1,7 @@
 From 4dc204860a550d96cd66ceaa4d0315403c645bbc Mon Sep 17 00:00:00 2001
 From: Anton Palgunov <toxblh@gmail.com>
 Date: Sat, 26 Dec 2026 04:11:35 +0000
-Subject: [PATCH 31/38] usb: typec: fusb302: do not wait for BC1.2 before PD
+Subject: [PATCH 31/39] usb: typec: fusb302: do not wait for BC1.2 before PD
  starts
 
 For a charger with default Rp tcpm_get_current_limit() polls the extcon

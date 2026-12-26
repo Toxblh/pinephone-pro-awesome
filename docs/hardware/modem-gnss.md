@@ -1,6 +1,6 @@
 # Modem and GNSS (Quectel EG25-G)
 
-The modem is switched on, visible on USB and asleep 99.95 % of the time, so it costs almost nothing now. But it starts in airplane mode every time, and it reports no SIM, so calls, SMS and data have never worked or been tested here.
+The modem is switched on, visible on USB and asleep 99.95 % of the time, so it costs almost nothing now. It started in airplane mode every time until 26 December 2026 (gap 2, fixed), and it reports no SIM, so calls, SMS and data have never worked or been tested here.
 The main work left: take it out of airplane mode, keep it alive across deep sleep (now it is lost and found again at every wake, about 22 s), and make power-off really power it off.
 
 Marks: [M] measured or read on the phone, [C] read in code, [D] datasheet or schematic, [I] inference, [?] not established.
@@ -109,6 +109,7 @@ There are two ways to control the module. They take the same GPIOs and the same 
   - eg25-manager stopped driving this pin high in [commit 99aa7e2b](https://gitlab.com/mobian1/eg25-manager/-/commit/99aa7e2bf7c3b93a84929ebc1ddc46ae881fde65), yet still requests it as an output, which gives 0 [C].
   - The factory default of `airplanecontrol` is off, but the module **saves** the value, and megi's `modem-power` writes 1 [C, D]. ALT 6.6 to 6.12.0 had that driver. Who set it on this phone is not known [?].
   - With this setting the module does not let `AT+CFUN=1` end airplane mode while the pin is low [D]. So a good SIM would still get no network.
+  - **Fixed on 26 December 2026** with `airplanecontrol` = 0 in [the config](../../config): the next start says `+CFUN: 1` [M]. A network with a SIM is still to be tried.
   - It does not explain "no SIM": in `CFUN=4` only the radio is off, the SIM works [D].
 
 **3. Power-off fails and reboots leave the modem running.** [M] In all logged stops the 30 s wait ends without "successfully powered down", then the reset pin is pulled. The datasheet gives **at least 29.5 s** from releasing PWRKEY to off, so the 30 s loop ends right at the edge [D]. After a quick reboot the log then says "STATUS is low, modem already powered" (3 of 3 starts about 40 s after the stop). Likely the module boots again by itself when the reboot lets go of the reset pin [I]. So:

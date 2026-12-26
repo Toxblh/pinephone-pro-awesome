@@ -1,7 +1,7 @@
 From 32a4b4206c10eb61bdaa979588ff5e7347a743a1 Mon Sep 17 00:00:00 2001
 From: Anton Palgunov <toxblh@gmail.com>
 Date: Sat, 26 Dec 2026 04:11:35 +0000
-Subject: [PATCH 30/38] usb: typec: tcpm: let the TCPC report a new current
+Subject: [PATCH 30/39] usb: typec: tcpm: let the TCPC report a new current
  limit
 
 For a charger with default Rp TCPM asks the TCPC driver for the current

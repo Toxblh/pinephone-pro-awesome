@@ -1,7 +1,7 @@
 From 23718c10186c8f90f5bfbd78174d2623e52202fd Mon Sep 17 00:00:00 2001
 From: Anton Palgunov <toxblh@gmail.com>
 Date: Sat, 26 Dec 2026 03:36:54 +0000
-Subject: [PATCH 05/38] wifi: brcmfmac: Use a 200 ms power save timeout by
+Subject: [PATCH 05/39] wifi: brcmfmac: Use a 200 ms power save timeout by
  default
 
 cfg80211 passes a timeout of -1 when userspace leaves the dynamic power

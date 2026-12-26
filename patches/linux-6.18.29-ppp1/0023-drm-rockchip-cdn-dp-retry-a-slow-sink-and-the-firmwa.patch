@@ -1,7 +1,7 @@
 From 34496c60b5fb77d09cb52009098e13217e6dae6b Mon Sep 17 00:00:00 2001
 From: Anton Palgunov <toxblh@gmail.com>
 Date: Sat, 26 Dec 2026 04:11:28 +0000
-Subject: [PATCH 23/38] drm/rockchip: cdn-dp: retry a slow sink and the
+Subject: [PATCH 23/39] drm/rockchip: cdn-dp: retry a slow sink and the
  firmware from the work
 
 If a sink does not answer on AUX, the event work polls it for 5 s with

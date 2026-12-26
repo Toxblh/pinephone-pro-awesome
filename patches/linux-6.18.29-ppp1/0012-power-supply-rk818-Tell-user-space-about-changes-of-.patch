@@ -1,7 +1,7 @@
 From 863f67962f8fa5d46de55a2c1d5a1524e6ca4705 Mon Sep 17 00:00:00 2001
 From: Anton Palgunov <toxblh@gmail.com>
 Date: Sat, 26 Dec 2026 03:41:55 +0000
-Subject: [PATCH 12/38] power: supply: rk818: Tell user space about changes of
+Subject: [PATCH 12/39] power: supply: rk818: Tell user space about changes of
  the battery
 
 The gauge was meant to report changes of the charge level, but the power

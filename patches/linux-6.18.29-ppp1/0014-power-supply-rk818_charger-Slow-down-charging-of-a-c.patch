@@ -1,7 +1,7 @@
 From 6b103252b1971f7c9ccb33884a9a01799263ce1b Mon Sep 17 00:00:00 2001
 From: Anton Palgunov <toxblh@gmail.com>
 Date: Sat, 26 Dec 2026 03:42:51 +0000
-Subject: [PATCH 14/38] power: supply: rk818_charger: Slow down charging of a
+Subject: [PATCH 14/39] power: supply: rk818_charger: Slow down charging of a
  cold or hot battery
 
 Nothing reacts to the temperature of the battery, so a frozen or an

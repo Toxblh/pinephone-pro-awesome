@@ -1,7 +1,7 @@
 From eea5933b07d99aa1406131204425366e2d214fca Mon Sep 17 00:00:00 2001
 From: Anton Palgunov <toxblh@gmail.com>
 Date: Sat, 26 Dec 2026 04:11:36 +0000
-Subject: [PATCH 32/38] usb: typec: fusb302: switch VBUS off on shutdown
+Subject: [PATCH 32/39] usb: typec: fusb302: switch VBUS off on shutdown
 
 If a device is plugged in at a reboot, the boost converter of the PMIC
 stays on, because no driver switches it off. The boot loader and the next

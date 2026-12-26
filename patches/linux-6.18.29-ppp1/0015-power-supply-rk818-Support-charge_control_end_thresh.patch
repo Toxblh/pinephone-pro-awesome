@@ -1,7 +1,7 @@
 From a5e39b50323f27b846f42189c3aac0146000e65c Mon Sep 17 00:00:00 2001
 From: Anton Palgunov <toxblh@gmail.com>
 Date: Sat, 26 Dec 2026 03:43:14 +0000
-Subject: [PATCH 15/38] power: supply: rk818: Support
+Subject: [PATCH 15/39] power: supply: rk818: Support
  charge_control_end_threshold
 
 A battery that rests at 80 % on a desk lives longer than one that is kept

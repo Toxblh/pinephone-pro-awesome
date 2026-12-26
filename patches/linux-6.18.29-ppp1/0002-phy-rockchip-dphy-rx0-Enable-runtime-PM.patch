@@ -1,7 +1,7 @@
 From faf52437dfb8e8e779cce7914c986b22c6849f37 Mon Sep 17 00:00:00 2001
 From: Anton Palgunov <toxblh@gmail.com>
 Date: Sat, 26 Dec 2026 03:35:56 +0000
-Subject: [PATCH 02/38] phy: rockchip-dphy-rx0: Enable runtime PM
+Subject: [PATCH 02/39] phy: rockchip-dphy-rx0: Enable runtime PM
 
 The RX0 D-PHY is described as a part of the VIO power domain, but its
 driver never enables runtime PM. genpd has to assume that such a device

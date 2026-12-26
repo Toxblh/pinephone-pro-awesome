@@ -35,6 +35,11 @@ does the driver keep the chip on.
 
 Count to five after the screen has gone dark. `Gesture 0xcc` in the log is the chip's own double tap.
 
+## In use since 26 December 2026
+
+While the phone is awake with a dark screen the controller is in this mode too, and a double tap lights the screen: kernel patch 0039 in
+[linux-6.18.29-ppp1](../patches/linux-6.18.29-ppp1) and phosh patch 0010 in [feel-0.49](../patches/feel-0.49). Tried by hand on the phone.
+
 ## What is left for deep sleep
 
 **Why the touch pin does not wake it.** The [RK3399 datasheet](https://rockchips.net/wp-content/uploads/2025/03/Rockchip-RK3399-Datasheet-V2.1-20200323.pdf)

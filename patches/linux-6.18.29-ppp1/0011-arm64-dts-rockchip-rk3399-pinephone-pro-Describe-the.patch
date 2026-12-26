@@ -1,7 +1,7 @@
 From 81e5bc7b235fe099c02778a8baf8688265a29c4e Mon Sep 17 00:00:00 2001
 From: Anton Palgunov <toxblh@gmail.com>
 Date: Sat, 26 Dec 2026 03:41:29 +0000
-Subject: [PATCH 11/38] arm64: dts: rockchip: rk3399-pinephone-pro: Describe
+Subject: [PATCH 11/39] arm64: dts: rockchip: rk3399-pinephone-pro: Describe
  the battery thermistor
 
 The thermistor of the battery is connected to TS1 of the RK818. Add its

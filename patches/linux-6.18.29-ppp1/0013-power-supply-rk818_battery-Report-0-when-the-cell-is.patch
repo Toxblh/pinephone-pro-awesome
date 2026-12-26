@@ -1,7 +1,7 @@
 From bb59e02dd7aaa7a39ca28e68b1dfe85915116c0a Mon Sep 17 00:00:00 2001
 From: Anton Palgunov <toxblh@gmail.com>
 Date: Sat, 26 Dec 2026 03:42:21 +0000
-Subject: [PATCH 13/38] power: supply: rk818_battery: Report 0 % when the cell
+Subject: [PATCH 13/39] power: supply: rk818_battery: Report 0 % when the cell
  is empty
 
 When the charge level is wrong, the gauge comes down to 0 % only after the

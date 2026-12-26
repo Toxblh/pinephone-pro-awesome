@@ -1,7 +1,7 @@
 From e27331150dd43b3bf1d821b5e0f395ea6da6c2b0 Mon Sep 17 00:00:00 2001
 From: Anton Palgunov <toxblh@gmail.com>
 Date: Sat, 26 Dec 2026 04:11:29 +0000
-Subject: [PATCH 25/38] usb: typec: fusb302: read all messages of one interrupt
+Subject: [PATCH 25/39] usb: typec: fusb302: read all messages of one interrupt
 
 The handler reads one message for TX_SUCCESS and one for GCRCSENT. The
 interrupt bits do not count: if the partner is quick, its GoodCRC and one

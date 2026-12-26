@@ -1,7 +1,7 @@
 From 0375d9f1d6e2df8ffedb56a6db1d5d999fda1dff Mon Sep 17 00:00:00 2001
 From: Anton Palgunov <toxblh@gmail.com>
 Date: Sat, 26 Dec 2026 03:37:34 +0000
-Subject: [PATCH 07/38] media: dw9714: Power the lens only while it is out of
+Subject: [PATCH 07/39] media: dw9714: Power the lens only while it is out of
  its rest position
 
 The driver keeps the chip powered for as long as a program has the subdev

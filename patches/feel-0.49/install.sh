@@ -3,7 +3,7 @@
 # the system files; packages stay as they are. Works with or without phosh-super.service, goes on top of it.
 # Takes effect at the next start of the session (reboot, or restart of the login manager).
 # Run "off" before updating phoc, phosh or gnome-settings-daemon: rpm can't replace a file that is mounted over.
-set -e; P=/opt/phosh-feel; U=/etc/systemd/system; D=$(cd "$(dirname "$0")" && pwd)
+set -e; P=/opt/phosh-feel; U=/etc/systemd/system; R=/etc/udev/rules.d/80-phosh-feel-touch.rules; D=$(cd "$(dirname "$0")" && pwd)
 BUILT='phoc 0.49.0-alt2
 phosh 0.49.0-alt2
 gnome-settings-daemon 48.1-alt1
@@ -65,10 +65,15 @@ ExecStart=$P/ok
 [Install]
 WantedBy=multi-user.target
 I
+  # phosh runs as the user and tells the touch controller when to look for the double tap (kernel ppp1 has the switch)
+  cat > $R <<'I'
+ACTION!="remove", SUBSYSTEM=="i2c", DRIVER=="Goodix-TS", RUN+="/bin/sh -c 'f=/sys$devpath/double_tap_wake; [ ! -e $$f ] || { chgrp video $$f; chmod 664 $$f; }'"
+I
+  udevadm control --reload; udevadm trigger --action=change --subsystem-match=i2c
   systemctl daemon-reload; systemctl enable --now phosh-feel.service phosh-feel-ok.service
   active || { echo "did not start, see: journalctl -u phosh-feel"; exit 1; }
   echo "on; reboot or restart the login manager";;
-off) systemctl disable --now phosh-feel-ok.service phosh-feel.service || true; rm -f $U/phosh-feel.service $U/phosh-feel-ok.service; systemctl daemon-reload; rm -rf $P; echo "off; reboot or restart the login manager";;
+off) systemctl disable --now phosh-feel-ok.service phosh-feel.service || true; rm -f $U/phosh-feel.service $U/phosh-feel-ok.service $R; udevadm control --reload; systemctl daemon-reload; rm -rf $P; echo "off; reboot or restart the login manager";;
 versions) versions;;
 *) active && echo "mounted" || echo "not mounted"; [ ! -f $P/starts ] || echo "starts without a lasting session: $(cat $P/starts)"; versions || true
   for p in $(pgrep -x phoc) $(pgrep -x phosh) $(pgrep -x gsd-power); do i=$(stat -L -c %d:%i /proc/$p/exe); r=packaged; for f in phoc phosh gsd-power; do [ ! -e $P/$f ] || [ "$(stat -c %d:%i $P/$f)" != "$i" ] || r=patched; done; echo "$(cat /proc/$p/comm) $p: $r"; done;;

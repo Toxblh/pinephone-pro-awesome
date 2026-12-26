@@ -1,4 +1,37 @@
-# /etc/eg25-manager/ : merged over the file in /usr/share/eg25-manager.
-# ModemManager needs about 22 s after waking; after the default 9 s the manager resets a healthy modem.
+# only this value differs from /usr/share/eg25-manager: ModemManager needs about 22 s after waking, 9 s made the manager reset a healthy modem
 [suspend]
 recovery_timeout = 30
+
+# The whole list of /usr/share/eg25-manager (a list here replaces that one), plus airplanecontrol = 0: the W_DISABLE# pin is always low,
+# and with the setting on the module keeps its radio off, so no SIM would get a network.
+[at]
+configure = [
+    { cmd = "QGMR" },
+    { cmd = "QDAI", expect = "3,0,0,4,0,1,1,1" },
+    { cmd = "QCFG", subcmd = "risignaltype", expect = "\"physical\"" },
+    { cmd = "QCFG", subcmd = "ims", expect = "1" },
+    { cmd = "QCFG", subcmd = "apready", expect = "1,0,500" },
+    { cmd = "QCFG", subcmd = "urc/ri/ring", expect = "\"pulse\",120,1000,5000,\"off\",1" },
+    { cmd = "QCFG", subcmd = "urc/ri/smsincoming", expect = "\"pulse\",120,1" },
+    { cmd = "QCFG", subcmd = "urc/ri/other", expect = "\"off\",1,1" },
+    { cmd = "QCFG", subcmd = "urc/delay", expect = "0" },
+    { cmd = "QCFG", subcmd = "urc/cache", expect = "0" },
+    { cmd = "QCFG", subcmd = "urc/ri/pin", expect = "uart_ri" },
+    { cmd = "QURCCFG", subcmd = "urcport", expect = "\"all\"" },
+    { cmd = "QSCLK", value = "1" },
+    { cmd = "QGPSXTRA", expect = "1" },
+    { cmd = "QGPSCFG", subcmd = "gnssconfig", expect = "4" },
+    { cmd = "QGPSCFG", subcmd = "odpcontrol", expect = "0" },
+    { cmd = "QGPSCFG", subcmd = "dpoenable", expect = "1" },
+    { cmd = "QGPSCFG", subcmd = "gpsnmeatype", expect = "31" },
+    { cmd = "QGPSCFG", subcmd = "glonassnmeatype", expect = "7" },
+    { cmd = "QGPSCFG", subcmd = "galileonmeatype", expect = "0" },
+    { cmd = "QGPSCFG", subcmd = "beidounmeatype", expect = "0" },
+    { cmd = "QGPSCFG", subcmd = "autogps", expect = "0" },
+    { cmd = "QCFG", subcmd = "fast/poweroff", expect = "0" },
+    { cmd = "QCFG", subcmd = "sleepind/level", expect = "0" },
+    { cmd = "QCFG", subcmd = "wakeupin/level", expect = "0,0" },
+    { cmd = "QCFG", subcmd = "ApRstLevel", expect = "1" },
+    { cmd = "QCFG", subcmd = "ModemRstLevel", expect = "1" },
+    { cmd = "QCFG", subcmd = "airplanecontrol", value = "0" },
+]

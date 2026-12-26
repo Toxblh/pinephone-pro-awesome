@@ -1,7 +1,7 @@
 From 854db7ab7b69dd39cec52423a9494a1ecd9e4497 Mon Sep 17 00:00:00 2001
 From: Anton Palgunov <toxblh@gmail.com>
 Date: Sat, 26 Dec 2026 04:03:49 +0000
-Subject: [PATCH 19/38] kbuild: Let CONFIG_LOCALVERSION take effect again
+Subject: [PATCH 19/39] kbuild: Let CONFIG_LOCALVERSION take effect again
 
 The distribution writes only KERNELVERSION into kernel.release, because its
 package sets the whole suffix through EXTRAVERSION. A kernel that is built

@@ -1,7 +1,7 @@
 From 370a1e1f0f8fa79564115d8f443a7edd4526ed5a Mon Sep 17 00:00:00 2001
 From: Anton Palgunov <toxblh@gmail.com>
 Date: Sat, 26 Dec 2026 04:57:34 +0000
-Subject: [PATCH 38/38] i2c: rk3x: restore the clock divider before interrupts
+Subject: [PATCH 38/39] i2c: rk3x: restore the clock divider before interrupts
  come back
 
 In deep sleep of the RK3399 the controller loses its clock divider. The

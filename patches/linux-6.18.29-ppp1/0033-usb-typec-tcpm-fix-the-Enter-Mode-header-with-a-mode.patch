@@ -1,7 +1,7 @@
 From ea17eea8a5bbce439381251e56e9cfe5c76cb330 Mon Sep 17 00:00:00 2001
 From: Anton Palgunov <toxblh@gmail.com>
 Date: Sat, 26 Dec 2026 04:11:38 +0000
-Subject: [PATCH 33/38] usb: typec: tcpm: fix the Enter Mode header with a mode
+Subject: [PATCH 33/39] usb: typec: tcpm: fix the Enter Mode header with a mode
  VDO
 
 The second argument of VDO() is the one bit "structured VDM" field, not a

@@ -1,7 +1,7 @@
 From ffa46c59f7ad0e7c6123b2ab533227c1aa013aec Mon Sep 17 00:00:00 2001
 From: Anton Palgunov <toxblh@gmail.com>
 Date: Sat, 26 Dec 2026 03:35:56 +0000
-Subject: [PATCH 03/38] drm/rockchip: dw-mipi-dsi: Power down the controller
+Subject: [PATCH 03/39] drm/rockchip: dw-mipi-dsi: Power down the controller
  with the display off
 
 bind() takes a runtime PM reference and the PLL reference clock and keeps

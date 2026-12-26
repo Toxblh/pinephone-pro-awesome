@@ -1,7 +1,7 @@
 From 4984667ebc4dae730d9a732c0b47e7910ec6b308 Mon Sep 17 00:00:00 2001
 From: Anton Palgunov <toxblh@gmail.com>
 Date: Sat, 26 Dec 2026 04:11:42 +0000
-Subject: [PATCH 36/38] usb: typec: tcpm: do not wait 920 ms for VBUS to go off
+Subject: [PATCH 36/39] usb: typec: tcpm: do not wait 920 ms for VBUS to go off
  at probe
 
 At probe TCPM resets the port for a clean start, and then waits up to

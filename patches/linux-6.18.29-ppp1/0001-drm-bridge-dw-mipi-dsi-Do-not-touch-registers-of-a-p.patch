@@ -1,7 +1,7 @@
 From 9e458506b6dc2c47a41d7d8f59a5da98542fa576 Mon Sep 17 00:00:00 2001
 From: Anton Palgunov <toxblh@gmail.com>
 Date: Sat, 26 Dec 2026 03:35:56 +0000
-Subject: [PATCH 01/38] drm/bridge: dw-mipi-dsi: Do not touch registers of a
+Subject: [PATCH 01/39] drm/bridge: dw-mipi-dsi: Do not touch registers of a
  powered off controller
 
 The controller is clocked and powered only from pre_enable() to

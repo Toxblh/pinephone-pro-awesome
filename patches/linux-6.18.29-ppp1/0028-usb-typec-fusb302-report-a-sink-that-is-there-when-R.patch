@@ -1,7 +1,7 @@
 From 9bbb5da47e959ed9689a1d4e2c4a7cae14b4a439 Mon Sep 17 00:00:00 2001
 From: Anton Palgunov <toxblh@gmail.com>
 Date: Sat, 26 Dec 2026 04:11:32 +0000
-Subject: [PATCH 28/38] usb: typec: fusb302: report a sink that is there when
+Subject: [PATCH 28/39] usb: typec: fusb302: report a sink that is there when
  Rp goes on
 
 A port that prefers the sink role first tries to be a sink (Try.SNK), then

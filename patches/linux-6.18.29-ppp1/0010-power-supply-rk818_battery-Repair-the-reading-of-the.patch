@@ -1,7 +1,7 @@
 From 2f59cd7112682e4a77e2c65c1151879713c3ab58 Mon Sep 17 00:00:00 2001
 From: Anton Palgunov <toxblh@gmail.com>
 Date: Sat, 26 Dec 2026 03:41:28 +0000
-Subject: [PATCH 10/38] power: supply: rk818_battery: Repair the reading of the
+Subject: [PATCH 10/39] power: supply: rk818_battery: Repair the reading of the
  temperature
 
 The gauge can read the thermistor of the battery, but the code has never

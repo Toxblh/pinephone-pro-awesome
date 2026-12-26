@@ -1,7 +1,7 @@
 From d4861f995f5f2535068d37187e0b9cdd452e1602 Mon Sep 17 00:00:00 2001
 From: Anton Palgunov <toxblh@gmail.com>
 Date: Sat, 26 Dec 2026 03:37:35 +0000
-Subject: [PATCH 08/38] clk: rockchip: rk3399: Add a parameter for the rate of
+Subject: [PATCH 08/39] clk: rockchip: rk3399: Add a parameter for the rate of
  the CCI
 
 aclk_cci_pre, the clock of the coherent interconnect between the CPU

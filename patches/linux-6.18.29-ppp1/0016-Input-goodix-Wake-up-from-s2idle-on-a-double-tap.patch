@@ -1,7 +1,7 @@
 From f707c3da7bd5f72a99752ed1e65a4123d3da982d Mon Sep 17 00:00:00 2001
 From: Anton Palgunov <toxblh@gmail.com>
 Date: Sat, 26 Dec 2026 03:45:17 +0000
-Subject: [PATCH 16/38] Input: goodix: Wake up from s2idle on a double tap
+Subject: [PATCH 16/39] Input: goodix: Wake up from s2idle on a double tap
 
 The controller can look for gestures on its own, with much less power than
 in normal scanning, and pulse the interrupt line when it sees one. Use this

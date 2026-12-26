@@ -1,7 +1,7 @@
 From 86007427f65bbfbd6c5f0bd0626ebc032b8704e1 Mon Sep 17 00:00:00 2001
 From: Anton Palgunov <toxblh@gmail.com>
 Date: Sat, 26 Dec 2026 04:11:33 +0000
-Subject: [PATCH 29/38] usb: typec: fusb302: do not set up CC again to change
+Subject: [PATCH 29/39] usb: typec: fusb302: do not set up CC again to change
  Rp
 
 A PD 3.0 source changes Rp before and after each message exchange that it

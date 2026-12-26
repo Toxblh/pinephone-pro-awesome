@@ -1,7 +1,7 @@
 From 8f68e20f66ac61e3b50920c771cd613cc40d8247 Mon Sep 17 00:00:00 2001
 From: Anton Palgunov <toxblh@gmail.com>
 Date: Sat, 26 Dec 2026 03:46:05 +0000
-Subject: [PATCH 18/38] arm64: dts: rockchip: rk3399-pinephone-pro: Raise the
+Subject: [PATCH 18/39] arm64: dts: rockchip: rk3399-pinephone-pro: Raise the
  proximity threshold
 
 The sensor reads up to 67 with nothing near it, and the value differs from
