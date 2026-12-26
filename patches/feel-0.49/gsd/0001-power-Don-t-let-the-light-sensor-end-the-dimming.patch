@@ -1,0 +1,31 @@
+From e11a05f0243c7a99d00339ff057b16598aa87a05 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sat, 26 Dec 2026 03:49:55 +0000
+Subject: [PATCH 1/2] power: Don't let the light sensor end the dimming
+
+With automatic brightness each reading of the light sensor sets the brightness,
+also while the screen is dimmed before it blanks. So the dimming ended with the
+next change of light. Ignore the sensor until the brightness from before the
+dimming is back.
+---
+ plugins/power/gsd-power-manager.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/plugins/power/gsd-power-manager.c b/plugins/power/gsd-power-manager.c
+index 8a58291..7eec624 100644
+--- a/plugins/power/gsd-power-manager.c
++++ b/plugins/power/gsd-power-manager.c
+@@ -2847,6 +2847,10 @@ iio_proxy_changed (GsdPowerManager *manager)
+         if (!g_settings_get_boolean (manager->settings, "ambient-enabled"))
+                 return;
+ 
++        /* Dimmed as nobody is there, the next light reading must not end that */
++        if (manager->pre_dim_brightness >= 0)
++                return;
++
+         /* get latest results, which do not have to be Lux */
+         val_has = g_dbus_proxy_get_cached_property (manager->iio_proxy, "HasAmbientLight");
+         if (val_has == NULL || !g_variant_get_boolean (val_has))
+-- 
+2.50.1
+

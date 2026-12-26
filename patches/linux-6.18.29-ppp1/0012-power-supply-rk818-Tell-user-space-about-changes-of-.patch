@@ -1,0 +1,166 @@
+From 863f67962f8fa5d46de55a2c1d5a1524e6ca4705 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sat, 26 Dec 2026 03:41:55 +0000
+Subject: [PATCH 12/38] power: supply: rk818: Tell user space about changes of
+ the battery
+
+The gauge was meant to report changes of the charge level, but the power
+supply that it wants to notify does not exist: the "rk818-battery" supply
+belongs to the charger driver. So programs like UPower see a new level or
+state only when they poll, which also delays the shutdown of an empty
+phone.
+
+Let the gauge call a notifier chain after each update, and let the charger
+driver send the event when the level or the state has changed.
+---
+ drivers/power/supply/rk818_battery.c | 16 ++++++++++
+ drivers/power/supply/rk818_battery.h |  8 +++--
+ drivers/power/supply/rk818_charger.c | 46 +++++++++++++++++++++++++++-
+ 3 files changed, 66 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/power/supply/rk818_battery.c b/drivers/power/supply/rk818_battery.c
+index e08c7debe..0377be320 100644
+--- a/drivers/power/supply/rk818_battery.c
++++ b/drivers/power/supply/rk818_battery.c
+@@ -22,6 +22,7 @@
+ #include <linux/jiffies.h>
+ #include <linux/mfd/rk808.h>
+ #include <linux/module.h>
++#include <linux/notifier.h>
+ #include <linux/of_device.h>
+ #include <linux/of_gpio.h>
+ #include <linux/platform_device.h>
+@@ -2990,6 +2991,20 @@ static void rk818_bat_init_caltimer(struct rk818_battery *di)
+ 	INIT_DELAYED_WORK(&di->calib_delay_work, rk818_bat_internal_calib);
+ }
+ 
++static BLOCKING_NOTIFIER_HEAD(rk818_battery_notifier);
++
++int rk818_battery_register_notifier(struct notifier_block *nb)
++{
++	return blocking_notifier_chain_register(&rk818_battery_notifier, nb);
++}
++EXPORT_SYMBOL_GPL(rk818_battery_register_notifier);
++
++int rk818_battery_unregister_notifier(struct notifier_block *nb)
++{
++	return blocking_notifier_chain_unregister(&rk818_battery_notifier, nb);
++}
++EXPORT_SYMBOL_GPL(rk818_battery_unregister_notifier);
++
+ static void rk818_battery_work(struct work_struct *work)
+ {
+ 	struct rk818_battery *di =
+@@ -3003,6 +3018,7 @@ static void rk818_battery_work(struct work_struct *work)
+ 	rk818_bat_power_supply_changed(di);
+ 	rk818_bat_save_data(di);
+ 	rk818_bat_debug_info(di);
++	blocking_notifier_call_chain(&rk818_battery_notifier, 0, di);
+ 
+ 	queue_delayed_work(di->bat_monitor_wq, &di->bat_delay_work,
+ 			   msecs_to_jiffies(di->monitor_ms));
+diff --git a/drivers/power/supply/rk818_battery.h b/drivers/power/supply/rk818_battery.h
+index 3f2a5f7da..4493b5e7a 100644
+--- a/drivers/power/supply/rk818_battery.h
++++ b/drivers/power/supply/rk818_battery.h
+@@ -3,14 +3,16 @@
+ 
+ #include <linux/power_supply.h>
+ 
+-struct rk818_battery;
+-
++struct notifier_block;
+ struct rk818_battery;
+ 
+ int rk818_battery_get_property(struct rk818_battery *di,
+ 			       enum power_supply_property psp,
+ 			       union power_supply_propval *val);
+ struct rk818_battery* rk818_battery_get(void);
+-struct rk818_battery* rk818_battery_get(void);
++
++/* Called in process context each time the gauge has updated its values. */
++int rk818_battery_register_notifier(struct notifier_block *nb);
++int rk818_battery_unregister_notifier(struct notifier_block *nb);
+ 
+ #endif
+diff --git a/drivers/power/supply/rk818_charger.c b/drivers/power/supply/rk818_charger.c
+index 61ec35146..7a6fbd717 100644
+--- a/drivers/power/supply/rk818_charger.c
++++ b/drivers/power/supply/rk818_charger.c
+@@ -9,6 +9,7 @@
+ #include <linux/mfd/rk808.h>
+ #include <linux/mod_devicetable.h>
+ #include <linux/module.h>
++#include <linux/notifier.h>
+ #include <linux/of_device.h>
+ #include <linux/platform_device.h>
+ #include <linux/property.h>
+@@ -55,6 +56,11 @@ struct rk818_charger {
+ 
+ 	struct power_supply *usb_psy;
+ 	struct power_supply *charger_psy;
++	struct notifier_block gauge_nb;
++
++	/* values that user space has been told about */
++	int capacity;
++	int status;
+ 
+ 	bool apply_ilim;
+ };
+@@ -617,6 +623,38 @@ static const struct power_supply_desc rk818_charger_desc = {
+ 	.charge_behaviours	= BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO) | BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE),
+ };
+ 
++// }}}
++// {{{ Gauge updates
++
++static int rk818_charger_gauge_updated(struct notifier_block *nb,
++				       unsigned long action, void *data)
++{
++	struct rk818_charger *cg = container_of(nb, struct rk818_charger,
++						gauge_nb);
++	union power_supply_propval capacity, status;
++
++	if (rk818_charger_get_property(cg->charger_psy,
++				       POWER_SUPPLY_PROP_CAPACITY, &capacity) ||
++	    rk818_charger_get_property(cg->charger_psy,
++				       POWER_SUPPLY_PROP_STATUS, &status))
++		return NOTIFY_DONE;
++
++	if (capacity.intval != cg->capacity || status.intval != cg->status) {
++		cg->capacity = capacity.intval;
++		cg->status = status.intval;
++		power_supply_changed(cg->charger_psy);
++	}
++
++	return NOTIFY_OK;
++}
++
++static void rk818_charger_unregister_gauge(void *data)
++{
++	struct rk818_charger *cg = data;
++
++	rk818_battery_unregister_notifier(&cg->gauge_nb);
++}
++
+ // }}}
+ 
+ static int rk818_charger_probe(struct platform_device *pdev)
+@@ -675,7 +713,13 @@ static int rk818_charger_probe(struct platform_device *pdev)
+ 
+ 	rk818_usb_power_external_power_changed(cg->usb_psy);
+ 
+-	return 0;
++	cg->capacity = -1;
++	cg->gauge_nb.notifier_call = rk818_charger_gauge_updated;
++	ret = rk818_battery_register_notifier(&cg->gauge_nb);
++	if (ret)
++		return ret;
++
++	return devm_add_action_or_reset(dev, rk818_charger_unregister_gauge, cg);
+ }
+ 
+ static void rk818_charger_remove(struct platform_device *pdev)
+-- 
+2.50.1
+

@@ -1,0 +1,65 @@
+From 7d152fbb57c7bdd9e48cf3544d86f0535431b543 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sat, 26 Dec 2026 04:11:31 +0000
+Subject: [PATCH 27/38] usb: typec: fusb302: really use two retries for PD 3.0
+
+The retry count is written with fusb302_i2c_set_bits(), which cannot clear
+a bit. tcpm_init() sets 3 (binary 11), so the later 2 (binary 10) changes
+nothing, and a PD 3.0 message is sent four times. PD 3.0 has nRetryCount 2,
+as the comment at the caller says.
+
+Write the whole field. The function is called for every message, so also
+remember the value and leave out the two transfers if it does not change.
+---
+ drivers/usb/typec/tcpm/fusb302.c | 19 +++++++++++++++----
+ 1 file changed, 15 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/usb/typec/tcpm/fusb302.c b/drivers/usb/typec/tcpm/fusb302.c
+index f2c4b3028..27ab97f65 100644
+--- a/drivers/usb/typec/tcpm/fusb302.c
++++ b/drivers/usb/typec/tcpm/fusb302.c
+@@ -106,6 +106,7 @@ struct fusb302_chip {
+ 	bool vbus_on;
+ 	bool charge_on;
+ 	bool pd_rx_on;
++	u8 tx_retries;	/* N_RETRIES bits of CONTROL3, 0 if not set yet */
+ 	bool vbus_present;
+ 	enum typec_cc_polarity cc_polarity;
+ 	enum typec_cc_status cc1;
+@@ -425,12 +426,21 @@ static int fusb302_sw_reset(struct fusb302_chip *chip)
+ 
+ static int fusb302_enable_tx_auto_retries(struct fusb302_chip *chip, u8 retry_count)
+ {
+-	int ret = 0;
++	int ret;
+ 
+-	ret = fusb302_i2c_set_bits(chip, FUSB_REG_CONTROL3, retry_count |
+-				   FUSB_REG_CONTROL3_AUTO_RETRY);
++	/* This is called for each message, mostly with the same value */
++	if (chip->tx_retries == retry_count)
++		return 0;
+ 
+-	return ret;
++	ret = fusb302_i2c_mask_write(chip, FUSB_REG_CONTROL3,
++				     FUSB_REG_CONTROL3_N_RETRIES_MASK,
++				     retry_count | FUSB_REG_CONTROL3_AUTO_RETRY);
++	if (ret < 0)
++		return ret;
++
++	chip->tx_retries = retry_count;
++
++	return 0;
+ }
+ 
+ /*
+@@ -478,6 +488,7 @@ static int tcpm_init(struct tcpc_dev *dev)
+ 	ret = fusb302_sw_reset(chip);
+ 	if (ret < 0)
+ 		return ret;
++	chip->tx_retries = 0;
+ 	ret = fusb302_enable_tx_auto_retries(chip, FUSB_REG_CONTROL3_N_RETRIES_3);
+ 	if (ret < 0)
+ 		return ret;
+-- 
+2.50.1
+

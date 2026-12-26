@@ -1,0 +1,11 @@
+[Unit]
+Description=Fixed power settings of the kernel
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/libexec/ppp-power/tune on
+ExecStop=/usr/libexec/ppp-power/tune off
+
+[Install]
+WantedBy=multi-user.target

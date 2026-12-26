@@ -1,0 +1,285 @@
+From fb238c772d368dc29c02ca9969e283ef2b9cb9ba Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sat, 26 Dec 2026 03:50:10 +0000
+Subject: [PATCH 9/9] screen-saver-manager: Open an app with a double press of
+ the power key
+
+Off unless an application is set. The first press still blanks the screen right
+away, only the lock waits for the rest of the 400 ms. So when the phone was
+unlocked it stays so. If the screen was locked already the PIN is asked for
+first.
+---
+ src/screen-saver-manager.c | 129 +++++++++++++++++++++++++++++++++++++
+ src/shell-priv.h           |   1 +
+ src/shell.c                |  23 +++++++
+ 3 files changed, 153 insertions(+)
+
+diff --git a/src/screen-saver-manager.c b/src/screen-saver-manager.c
+index 222a0a1..c969b51 100644
+--- a/src/screen-saver-manager.c
++++ b/src/screen-saver-manager.c
+@@ -19,10 +19,15 @@
+ #include "util.h"
+ 
+ #include <glib/gstdio.h>
++#include <gio/gdesktopappinfo.h>
+ #include <gio/gunixfdlist.h>
++#include <gmobile.h>
+ 
+ #define LONG_PRESS_TIMEOUT 1 /* seconds */
+ 
++/* Second press of the power key within that time counts as double press */
++#define DOUBLE_PRESS_TIMEOUT_MS 400
++
+ /* Exists while the system is only awake to fetch messages */
+ #define QUIET_WAKEUP_FILE "/run/ppp-doze/quiet"
+ 
+@@ -85,6 +90,11 @@ typedef struct _PhoshScreenSaverManager
+ 
+   /* Power button */
+   guint    long_press_id;
++  GSettings *super_settings;
++  gint64   last_press;           /* only set when double press is enabled */
++  gboolean ignore_release;
++  guint    double_press_lock_id;
++  char    *pending_app;          /* to open after unlock */
+ 
+   GSettings *settings;
+   gboolean lock_enabled;
+@@ -128,9 +138,21 @@ unarm_lock_delay_timer (PhoshScreenSaverManager *self, const char *reason)
+ }
+ 
+ 
++static void
++on_double_press_lock_expired (gpointer data)
++{
++  PhoshScreenSaverManager *self = PHOSH_SCREEN_SAVER_MANAGER (data);
++
++  self->double_press_lock_id = 0;
++  phosh_lockscreen_manager_set_locked (self->lockscreen_manager, TRUE);
++}
++
++
+ static void
+ arm_lock_delay_timer (PhoshScreenSaverManager *self, gboolean active, gboolean lock)
+ {
++  gint64 double_press_left;
++
+   if (!active || !lock) {
+     unarm_lock_delay_timer (self, "arm");
+     return;
+@@ -140,9 +162,26 @@ arm_lock_delay_timer (PhoshScreenSaverManager *self, gboolean active, gboolean l
+   if (phosh_lockscreen_manager_get_locked (self->lockscreen_manager))
+     return;
+ 
++  /* Will be locked in a moment */
++  if (self->double_press_lock_id)
++    return;
++
+   /* no delay, lock right away */
+   if (self->lock_delay == 0) {
+     unarm_lock_delay_timer (self, "arm");
++
++    /* The screen is already dark but whoever pressed the power key can still make this a double
++     * press. Nothing but the double press prevents the lock, not even the screen turning on. */
++    double_press_left = self->last_press ?
++      DOUBLE_PRESS_TIMEOUT_MS - (g_get_monotonic_time () - self->last_press) / 1000 : 0;
++    if (double_press_left > 0) {
++      self->double_press_lock_id = g_timeout_add_once (double_press_left,
++                                                       on_double_press_lock_expired,
++                                                       self);
++      g_source_set_name_by_id (self->double_press_lock_id, "[phosh] double_press_lock");
++      return;
++    }
++
+     phosh_lockscreen_manager_set_locked (self->lockscreen_manager, TRUE);
+     return;
+   }
+@@ -194,6 +233,81 @@ on_long_press (gpointer data)
+ }
+ 
+ 
++static void
++launch_app (const char *app_id)
++{
++  PhoshShell *shell = phosh_shell_get_default ();
++  g_autoptr (GDesktopAppInfo) info = g_desktop_app_info_new (app_id);
++
++  if (!info) {
++    g_warning ("Application '%s' for double press not found", app_id);
++    return;
++  }
++
++  phosh_shell_show_apps (shell);
++  phosh_app_tracker_launch_app_info (phosh_shell_get_app_tracker (shell), G_APP_INFO (info));
++}
++
++
++static void
++on_double_press (PhoshScreenSaverManager *self, const char *app_id)
++{
++  g_debug ("Power button double press detected");
++
++  g_clear_handle_id (&self->long_press_id, g_source_remove);
++  g_clear_handle_id (&self->double_press_lock_id, g_source_remove);
++
++  /* The first press might have blanked the screen, don't rely on `active` as that's only updated
++   * once the compositor is done */
++  phosh_shell_enable_power_save (phosh_shell_get_default (), FALSE);
++  phosh_trigger_feedback ("button-pressed");
++
++  if (phosh_lockscreen_manager_get_locked (self->lockscreen_manager)) {
++    g_free (self->pending_app);
++    self->pending_app = g_strdup (app_id);
++    phosh_lockscreen_manager_set_page (self->lockscreen_manager, PHOSH_LOCKSCREEN_PAGE_UNLOCK);
++    return;
++  }
++
++  launch_app (app_id);
++}
++
++
++/* Returns: %TRUE if the event got handled and must not have any other effect */
++static gboolean
++check_double_press (PhoshScreenSaverManager *self, gboolean press)
++{
++  g_autofree char *app_id = NULL;
++  gint64 now, last_press = self->last_press;
++
++  if (!press) {
++    gboolean ignore = self->ignore_release;
++
++    self->ignore_release = FALSE;
++    return ignore;
++  }
++
++  self->ignore_release = FALSE;
++  self->last_press = 0;
++  if (!self->super_settings)
++    return FALSE;
++
++  app_id = g_settings_get_string (self->super_settings, "power-double-press-app");
++  if (gm_str_is_null_or_empty (app_id))
++    return FALSE;
++
++  now = g_get_monotonic_time ();
++  if (last_press && now - last_press < DOUBLE_PRESS_TIMEOUT_MS * 1000) {
++    self->ignore_release = TRUE;
++    on_double_press (self, app_id);
++    return TRUE;
++  }
++
++  self->last_press = now;
++  return FALSE;
++}
++
++
+ static void
+ on_power_button_pressed (GSimpleAction *action, GVariant *param, gpointer data)
+ {
+@@ -201,6 +315,9 @@ on_power_button_pressed (GSimpleAction *action, GVariant *param, gpointer data)
+   static gboolean state_on_press;
+   gboolean press = g_variant_get_boolean (param);
+ 
++  if (check_double_press (self, press))
++    return;
++
+   /* We only detect long press when screen is active */
+   if (press && self->active == FALSE) {
+     if (self->long_press_id) {
+@@ -530,6 +647,12 @@ on_lockscreen_manager_locked_changed (PhoshScreenSaverManager *self)
+     return;
+ 
+   unarm_lock_delay_timer (self, "unlock");
++
++  if (self->pending_app) {
++    g_autofree char *app_id = g_steal_pointer (&self->pending_app);
++
++    launch_app (app_id);
++  }
+ }
+ 
+ 
+@@ -645,6 +768,8 @@ phosh_screen_saver_manager_dispose (GObject *object)
+   g_clear_object (&self->cancel);
+ 
+   unarm_lock_delay_timer (self, "dispose");
++  g_clear_handle_id (&self->double_press_lock_id, g_source_remove);
++  g_clear_pointer (&self->pending_app, g_free);
+   g_clear_handle_id (&self->idle_id, g_source_remove);
+   g_clear_handle_id (&self->dbus_name_id, g_bus_unown_name);
+ 
+@@ -655,6 +780,7 @@ phosh_screen_saver_manager_dispose (GObject *object)
+     g_dbus_interface_skeleton_unexport (G_DBUS_INTERFACE_SKELETON (self));
+ 
+   g_clear_object (&self->settings);
++  g_clear_object (&self->super_settings);
+   g_clear_object (&self->lockscreen_manager);
+   g_clear_object (&self->logind_session_proxy);
+   g_clear_object (&self->logind_manager_proxy);
+@@ -835,6 +961,8 @@ on_primary_monitor_power_mode_changed (PhoshScreenSaverManager *self,
+   }
+ 
+   if (active) {
++    /* The user lost interest */
++    g_clear_pointer (&self->pending_app, g_free);
+     arm_lock_delay_timer (self, active, self->lock_enabled);
+   } else {
+     unarm_lock_delay_timer (self, "power mode change");
+@@ -936,6 +1064,7 @@ phosh_screen_saver_manager_constructed (GObject *object)
+   g_settings_bind (self->settings, "lock-enabled", self, "lock-enabled", G_SETTINGS_BIND_GET);
+   g_settings_bind (self->settings, "lock-delay", self, "lock-delay", G_SETTINGS_BIND_GET);
+ 
++  self->super_settings = phosh_util_get_super_settings ();
+   add_keybindings (self);
+ 
+   self->presence = phosh_session_presence_get_default_failable ();
+diff --git a/src/shell-priv.h b/src/shell-priv.h
+index 04ef015..04dd61c 100644
+--- a/src/shell-priv.h
++++ b/src/shell-priv.h
+@@ -112,6 +112,7 @@ void                 phosh_shell_remove_global_keyboard_action_entries (PhoshShe
+ gboolean             phosh_shell_is_session_active (PhoshShell *self);
+ GdkAppLaunchContext *phosh_shell_get_app_launch_context (PhoshShell *self);
+ PhoshShellStateFlags phosh_shell_get_state (PhoshShell *self);
++void                 phosh_shell_show_apps (PhoshShell *self);
+ void                 phosh_shell_set_state (PhoshShell *self, PhoshShellStateFlags state, gboolean enabled);
+ gboolean             phosh_shell_get_show_splash (PhoshShell *self);
+ gboolean             phosh_shell_get_docked      (PhoshShell *self);
+diff --git a/src/shell.c b/src/shell.c
+index 9cb2bae..d4b973b 100644
+--- a/src/shell.c
++++ b/src/shell.c
+@@ -2381,6 +2381,29 @@ phosh_shell_get_state (PhoshShell *self)
+   return priv->shell_state;
+ }
+ 
++/**
++ * phosh_shell_show_apps:
++ * @self: The shell
++ *
++ * Fold the top panel and the overview so that an application that is about to
++ * be started is visible. The overview folds by itself when there's no other
++ * application yet.
++ */
++void
++phosh_shell_show_apps (PhoshShell *self)
++{
++  PhoshShellPrivate *priv;
++
++  g_return_if_fail (PHOSH_IS_SHELL (self));
++  priv = phosh_shell_get_instance_private (self);
++
++  if (priv->top_panel)
++    phosh_top_panel_fold (PHOSH_TOP_PANEL (priv->top_panel));
++
++  if (priv->home && phosh_toplevel_manager_get_num_toplevels (priv->toplevel_manager) > 0)
++    phosh_home_set_state (PHOSH_HOME (priv->home), PHOSH_HOME_STATE_FOLDED);
++}
++
+ /**
+  * phosh_shell_set_state:
+  * @self: The shell
+-- 
+2.50.1
+

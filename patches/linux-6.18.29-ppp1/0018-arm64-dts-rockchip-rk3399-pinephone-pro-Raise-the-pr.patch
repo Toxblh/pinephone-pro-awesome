@@ -1,0 +1,30 @@
+From 8f68e20f66ac61e3b50920c771cd613cc40d8247 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sat, 26 Dec 2026 03:46:05 +0000
+Subject: [PATCH 18/38] arm64: dts: rockchip: rk3399-pinephone-pro: Raise the
+ proximity threshold
+
+The sensor reads up to 67 with nothing near it, and the value differs from
+day to day. The threshold of 100 is too close to that: a bit of dirt on the
+glass is enough to keep the screen dark in a call. Use 300 as mainline
+does.
+---
+ arch/arm64/boot/dts/rockchip/rk3399-pinephone-pro.dts | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/arch/arm64/boot/dts/rockchip/rk3399-pinephone-pro.dts b/arch/arm64/boot/dts/rockchip/rk3399-pinephone-pro.dts
+index c0e8fd38b..fdafa6a12 100644
+--- a/arch/arm64/boot/dts/rockchip/rk3399-pinephone-pro.dts
++++ b/arch/arm64/boot/dts/rockchip/rk3399-pinephone-pro.dts
+@@ -999,7 +999,7 @@ light-sensor@48 {
+ 		vdd-supply = <&vcc_3v0>;
+ 		leda-supply = <&vcc_3v0>;
+ 		i2c-supply = <&vcc3v0_touch>;
+-		proximity-near-level = <100>;
++		proximity-near-level = <300>;
+ 	};
+ };
+ 
+-- 
+2.50.1
+

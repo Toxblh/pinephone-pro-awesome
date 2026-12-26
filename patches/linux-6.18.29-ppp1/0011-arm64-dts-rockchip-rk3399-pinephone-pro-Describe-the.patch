@@ -1,0 +1,39 @@
+From 81e5bc7b235fe099c02778a8baf8688265a29c4e Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sat, 26 Dec 2026 03:41:29 +0000
+Subject: [PATCH 11/38] arm64: dts: rockchip: rk3399-pinephone-pro: Describe
+ the battery thermistor
+
+The thermistor of the battery is connected to TS1 of the RK818. Add its
+table, from -20 to 60 degrees C, so that the gauge reports the real
+temperature instead of a constant 20 degrees. The values come from the
+newer kernel tree for this phone by Ondrej Jirman.
+---
+ arch/arm64/boot/dts/rockchip/rk3399-pinephone-pro.dts | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/arch/arm64/boot/dts/rockchip/rk3399-pinephone-pro.dts b/arch/arm64/boot/dts/rockchip/rk3399-pinephone-pro.dts
+index 911140172..4a1c6fd75 100644
+--- a/arch/arm64/boot/dts/rockchip/rk3399-pinephone-pro.dts
++++ b/arch/arm64/boot/dts/rockchip/rk3399-pinephone-pro.dts
+@@ -843,6 +843,17 @@ battery {
+ 			power_off_thresd = <3400>;
+ 			zero_algorithm_vol = <3950>;
+ 			fb_temperature = <105>;
++			/* -20 to 60 degrees C in steps of one, in ohm */
++			ntc_table = <26459 25009 23649 22372 21174 20048 18990 17996 17060 16180
++				15352 14571 13836 13143 12489 11873 11291 10742 10223 9733
++				9269 8831 8416 8024 7653 7301 6968 6652 6353 6069
++				5800 5544 5301 5071 4852 4644 4446 4258 4079 3909
++				3747 3593 3446 3306 3172 3045 2924 2808 2697 2592
++				2491 2395 2304 2216 2132 2052 1975 1902 1832 1765
++				1700 1639 1580 1523 1469 1417 1368 1320 1274 1230
++				1188 1148 1109 1072 1036 1001 968 937 906 877
++				848>;
++			ntc_degree_from = <1 20>;
+ 			sample_res = <10>;
+ 			max_soc_offset = <60>;
+ 			energy_mode = <0>;
+-- 
+2.50.1
+

@@ -1,0 +1,161 @@
+From 2f59cd7112682e4a77e2c65c1151879713c3ab58 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sat, 26 Dec 2026 03:41:28 +0000
+Subject: [PATCH 10/38] power: supply: rk818_battery: Repair the reading of the
+ temperature
+
+The gauge can read the thermistor of the battery, but the code has never
+run on this board and has some mistakes:
+
+ - outside of the table the result is in degrees, while the rest of the
+   code and the power supply class use tenths of a degree, so a very hot
+   battery is reported as one of 6 degrees
+ - the temperature is set to 20 degrees before each reading, which takes a
+   second, so a program can see this value at any time
+ - a reading that differs by more than 5 degrees from the last one is
+   dropped without a limit, so after a real jump, for example during a
+   long suspend, the old value stays forever
+
+Convert the values, change the temperature only after a complete reading,
+and accept a jump when three readings in a row show it. Read once in 30
+seconds instead of 5, because the reading keeps the work busy for a second,
+which delays a suspend, and read again soon after a resume.
+---
+ drivers/power/supply/rk818_battery.c | 88 +++++++++++++++-------------
+ 1 file changed, 47 insertions(+), 41 deletions(-)
+
+diff --git a/drivers/power/supply/rk818_battery.c b/drivers/power/supply/rk818_battery.c
+index f3426524d..e08c7debe 100644
+--- a/drivers/power/supply/rk818_battery.c
++++ b/drivers/power/supply/rk818_battery.c
+@@ -224,6 +224,9 @@ enum bat_mode {
+ #define NTC_60UA_MAX_MEASURE		36666
+ #define NTC_40UA_MAX_MEASURE		55000
+ #define NTC_20UA_MAX_MEASURE		110000
++#define NTC_READ_SEC			30
++#define NTC_JUMP_READINGS		3
++#define NTC_DEFAULT_TEMPERATURE		200
+ 
+ // }}}
+ // {{{ Data arrays
+@@ -364,7 +367,10 @@ struct rk818_battery {
+ 	bool				adc_allow_update;
+ 	bool				s2r; /*suspend to resume*/
+ 	u32				work_mode;
+-	int				temperature;
++	int				temperature; /* in 0.1 degrees C */
++	bool				temp_valid;
++	u32				temp_jumps;
++	u32				temp_skip;
+ 	u32				monitor_ms;
+ 	u32				pwroff_min;
+ 	u32				adc_calib_cnt;
+@@ -2775,51 +2781,49 @@ static int rk818_bat_get_ntc_res(struct rk818_battery *di)
+ 
+ static void rk818_bat_update_temperature(struct rk818_battery *di)
+ {
+-	static int old_temp, first_time = 1;
+-	u32 ntc_size, *ntc_table;
+-	int i, res, temp;
+-
+-	ntc_table = di->pdata->ntc_table;
+-	ntc_size = di->pdata->ntc_size;
+-	di->temperature = 200;
+-
+-	if (ntc_size) {
+-		res = rk818_bat_get_ntc_res(di);
+-		if (res < ntc_table[ntc_size - 1]) {
+-			di->temperature = di->pdata->ntc_degree_from +
+-					  di->pdata->ntc_size - 1;
+-			BAT_INFO("bat ntc upper max degree: R=%d\n", res);
+-		} else if (res > ntc_table[0]) {
+-			di->temperature = di->pdata->ntc_degree_from;
+-			BAT_INFO("bat ntc lower min degree: R=%d\n", res);
+-		} else {
+-			for (i = 0; i < ntc_size; i++) {
+-				if (res >= ntc_table[i])
+-					break;
+-			}
++	u32 ntc_size = di->pdata->ntc_size;
++	u32 *ntc_table = di->pdata->ntc_table;
++	int i, res;
++	int temp;
+ 
+-			/* if first in, init old_temp */
+-			temp = (i + di->pdata->ntc_degree_from) * 10;
+-			if (first_time == 1) {
+-				di->temperature = temp;
+-				old_temp = temp;
+-				first_time = 0;
+-			}
++	if (!ntc_size)
++		return;
+ 
+-			/*
+-			 * compare with old one, it's invalid when over 50
+-			 * and we should use old data.
+-			 */
+-			if (abs(temp - old_temp) > 50)
+-				temp = old_temp;
+-			else
+-				old_temp = temp;
++	/* a reading takes a second, and a battery warms up slowly */
++	if (di->temp_skip) {
++		di->temp_skip--;
++		return;
++	}
+ 
+-			di->temperature = temp;
+-			DBG("<%s>. temperature = %d\n",
+-			    __func__, di->temperature);
++	res = rk818_bat_get_ntc_res(di);
++	if (res < (int)ntc_table[ntc_size - 1]) {
++		i = ntc_size - 1;
++		BAT_INFO("bat ntc upper max degree: R=%d\n", res);
++	} else if (res > (int)ntc_table[0]) {
++		i = 0;
++		BAT_INFO("bat ntc lower min degree: R=%d\n", res);
++	} else {
++		for (i = 0; i < ntc_size - 1; i++) {
++			if (res >= ntc_table[i])
++				break;
+ 		}
+ 	}
++
++	temp = (i + di->pdata->ntc_degree_from) * 10;
++
++	/*
++	 * A jump of more than 5 degrees is most likely a bad reading. Believe
++	 * it only when several readings in a row say so.
++	 */
++	if (di->temp_valid && abs(temp - di->temperature) > 50 &&
++	    ++di->temp_jumps < NTC_JUMP_READINGS)
++		return;
++
++	di->temp_jumps = 0;
++	di->temp_valid = true;
++	di->temperature = temp;
++	di->temp_skip = NTC_READ_SEC / max(di->pdata->monitor_sec, 1U);
++	DBG("<%s>. temperature = %d\n", __func__, di->temperature);
+ }
+ 
+ // }}}
+@@ -3012,6 +3016,7 @@ static void rk818_bat_init_info(struct rk818_battery *di)
+ 	di->design_cap = di->pdata->design_capacity;
+ 	di->qmax = di->pdata->design_qmax;
+ 	di->bat_res = di->pdata->bat_res;
++	di->temperature = NTC_DEFAULT_TEMPERATURE;
+ 	di->monitor_ms = di->pdata->monitor_sec * TIMER_MS_COUNTS;
+ 	di->boot_base = POWER_ON_SEC_BASE;
+ 	di->res_div = (di->pdata->sample_res == SAMPLE_RES_20MR) ?
+@@ -3345,6 +3350,7 @@ static int rk818_battery_resume(struct platform_device *dev)
+ 	}
+ 
+ 	di->s2r = true;
++	di->temp_skip = 0;
+ 	di->current_avg = rk818_bat_get_avg_current(di);
+ 	di->voltage_relax = rk818_bat_get_relax_voltage(di);
+ 	di->voltage_avg = rk818_bat_get_avg_voltage(di);
+-- 
+2.50.1
+

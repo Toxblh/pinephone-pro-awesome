@@ -1,0 +1,113 @@
+From 33ea3cfdf7f447053037a778649aea5114ee3f0c Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sat, 26 Dec 2026 03:37:48 +0000
+Subject: [PATCH 09/38] drm/panel: himax-hx8394: Shorten the delay after reset
+ for HSD060BHW4
+
+The driver waits 180 ms after the release of the reset. The datasheet of
+the HX8394-F asks for more than 50 ms. The time is a visible part of the
+delay between the power button and the picture.
+
+Move the delay to the panel description and use 60 ms for the panel of the
+PinePhone Pro. The other panels keep the 180 ms.
+
+Add the parameter reset_delay_ms, in case a panel needs more time than its
+datasheet says. It is used from the next time the panel is turned on:
+panel_himax_hx8394.reset_delay_ms=180 brings the old behaviour back.
+---
+ drivers/gpu/drm/panel/panel-himax-hx8394.c | 25 +++++++++++++++++++++-
+ 1 file changed, 24 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/panel/panel-himax-hx8394.c b/drivers/gpu/drm/panel/panel-himax-hx8394.c
+index e5b4c4ab3..a15792907 100644
+--- a/drivers/gpu/drm/panel/panel-himax-hx8394.c
++++ b/drivers/gpu/drm/panel/panel-himax-hx8394.c
+@@ -13,6 +13,7 @@
+ #include <linux/delay.h>
+ #include <linux/gpio/consumer.h>
+ #include <linux/media-bus-format.h>
++#include <linux/minmax.h>
+ #include <linux/mod_devicetable.h>
+ #include <linux/module.h>
+ #include <linux/firmware.h>
+@@ -79,11 +80,22 @@ struct hx8394 {
+ 	int init_seq_size;
+ };
+ 
++/* The datasheet asks for more than 50 ms */
++#define HX8394_RESET_DELAY_MIN_MS	55U
++#define HX8394_RESET_DELAY_MAX_MS	1000U
++
++static unsigned int reset_delay_ms;
++module_param(reset_delay_ms, uint, 0644);
++MODULE_PARM_DESC(reset_delay_ms,
++		 "Time from reset to the first command in ms, 55 to 1000 (0: default of the panel)");
++
+ struct hx8394_panel_desc {
+ 	const struct drm_display_mode *mode;
+ 	unsigned int lanes;
+ 	unsigned long mode_flags;
+ 	enum mipi_dsi_pixel_format format;
++	/* Time from the release of the reset to the first command, in ms */
++	unsigned int reset_delay_ms;
+ 	void (*init_sequence)(struct mipi_dsi_multi_context *dsi_ctx);
+ };
+ 
+@@ -218,6 +230,7 @@ static const struct hx8394_panel_desc hsd060bhw4_desc = {
+ 	.lanes = 4,
+ 	.mode_flags = MIPI_DSI_MODE_VIDEO | MIPI_DSI_MODE_VIDEO_BURST,
+ 	.format = MIPI_DSI_FMT_RGB888,
++	.reset_delay_ms = 60,
+ 	.init_sequence = hsd060bhw4_init_sequence,
+ };
+ 
+@@ -348,6 +361,7 @@ static const struct hx8394_panel_desc powkiddy_x55_desc = {
+ 	.mode_flags = MIPI_DSI_MODE_VIDEO | MIPI_DSI_MODE_VIDEO_BURST |
+ 		      MIPI_DSI_MODE_LPM | MIPI_DSI_MODE_NO_EOT_PACKET,
+ 	.format = MIPI_DSI_FMT_RGB888,
++	.reset_delay_ms = 180,
+ 	.init_sequence = powkiddy_x55_init_sequence,
+ };
+ 
+@@ -494,6 +508,7 @@ static const struct hx8394_panel_desc mchp_ac40t08a_desc = {
+ 	.lanes = 4,
+ 	.mode_flags = MIPI_DSI_MODE_VIDEO | MIPI_DSI_MODE_VIDEO_BURST,
+ 	.format = MIPI_DSI_FMT_RGB888,
++	.reset_delay_ms = 180,
+ 	.init_sequence = mchp_ac40t08a_init_sequence,
+ };
+ 
+@@ -635,6 +650,7 @@ static const struct hx8394_panel_desc hl055fhav028c_desc = {
+ 	.lanes = 4,
+ 	.mode_flags = MIPI_DSI_MODE_VIDEO | MIPI_DSI_MODE_VIDEO_BURST,
+ 	.format = MIPI_DSI_FMT_RGB888,
++	.reset_delay_ms = 180,
+ 	.init_sequence = hl055fhav028c_init_sequence,
+ };
+ 
+@@ -704,6 +720,7 @@ static int hx8394_unprepare(struct drm_panel *panel)
+ static int hx8394_prepare(struct drm_panel *panel)
+ {
+ 	struct hx8394 *ctx = panel_to_hx8394(panel);
++	unsigned int delay;
+ 	int ret;
+ 
+ 	dev_info(ctx->dev, "prepare\n");
+@@ -724,7 +741,13 @@ static int hx8394_prepare(struct drm_panel *panel)
+ 
+ 	gpiod_set_value_cansleep(ctx->reset_gpio, 0);
+ 
+-	msleep(180);
++	delay = READ_ONCE(reset_delay_ms);
++	if (delay)
++		delay = clamp(delay, HX8394_RESET_DELAY_MIN_MS,
++			      HX8394_RESET_DELAY_MAX_MS);
++	else
++		delay = ctx->desc->reset_delay_ms;
++	msleep(delay);
+ 
+ 	return 0;
+ 
+-- 
+2.50.1
+

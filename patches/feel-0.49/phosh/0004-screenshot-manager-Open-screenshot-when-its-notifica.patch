@@ -1,0 +1,76 @@
+From 366f2dd29048bce31678bf4149455f9c2f943049 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sat, 26 Dec 2026 03:50:10 +0000
+Subject: [PATCH 4/9] screenshot-manager: Open screenshot when its notification
+ gets tapped
+
+Backport of upstream commit f4acba2d.
+---
+ src/screenshot-manager.c | 44 ++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 44 insertions(+)
+
+diff --git a/src/screenshot-manager.c b/src/screenshot-manager.c
+index 2dfb433..971855e 100644
+--- a/src/screenshot-manager.c
++++ b/src/screenshot-manager.c
+@@ -112,6 +112,39 @@ G_DEFINE_TYPE_WITH_CODE (PhoshScreenshotManager,
+                            phosh_screenshot_manager_screenshot_iface_init));
+ 
+ 
++static void
++on_viewer_opened (GObject *source, GAsyncResult *result, gpointer data)
++{
++  g_autoptr (GError) err = NULL;
++
++  if (!g_app_info_launch_default_for_uri_finish (result, &err))
++    phosh_async_error_warn (err, "Unable to open screenshot");
++}
++
++
++static void
++on_notification_actioned (PhoshScreenshotManager *self,
++                          const char             *action,
++                          PhoshNotification      *noti)
++{
++  const char *filepath = g_object_get_data (G_OBJECT (noti), "filepath");
++  g_autofree char *uri = NULL;
++  g_autoptr (GFile) file = NULL;
++  g_autoptr (GdkAppLaunchContext) context = NULL;
++
++  g_return_if_fail (filepath);
++
++  file = g_file_new_for_path (filepath);
++  uri = g_file_get_uri (file);
++  context = gdk_display_get_app_launch_context (gdk_display_get_default ());
++  g_app_info_launch_default_for_uri_async (uri,
++                                           G_APP_LAUNCH_CONTEXT (context),
++                                           self->cancel,
++                                           on_viewer_opened,
++                                           NULL);
++}
++
++
+ static void
+ slurp_area_dispose (SlurpArea *slurp)
+ {
+@@ -245,6 +278,17 @@ screenshot_done (PhoshScreenshotManager *self, gboolean success)
+                          "body", msg,
+                          "image", icon,
+                          NULL);
++    if (success) {
++      g_object_set_data_full (G_OBJECT (noti),
++                              "filepath",
++                              g_strdup (self->frames->filename),
++                              g_free);
++      g_signal_connect_object (noti,
++                               "actioned",
++                               G_CALLBACK (on_notification_actioned),
++                               self,
++                               G_CONNECT_SWAPPED);
++    }
+ 
+     phosh_notify_manager_add_shell_notification (nm, noti, 0, 5000);
+     g_clear_pointer (&self->frames->filename, g_free);
+-- 
+2.50.1
+

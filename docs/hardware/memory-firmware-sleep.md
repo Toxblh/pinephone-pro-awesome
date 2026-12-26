@@ -107,7 +107,7 @@ Most complete: Rockchip's kernel together with Rockchip's BL31. Best deepest-sle
 
 5. **A few rails stay on that Rockchip's tablet switches off:** `vcca3v0_codec` and `vcca1v8_codec` [C]. The RK818's own cost is tiny: 28-52 uA per LDO, 250 uA for the 5 V boost [D]. Only what hangs on the rail counts.
 
-6. **No trace after a hang.** No ramoops area, no console copy in the kernel config, no armed watchdog, `pm_wakeup_irq` empty [M]. This makes every sleep or memory experiment harder to judge.
+6. **No trace after a hang.** No ramoops area, no console copy in the kernel config, no armed watchdog as shipped (one file arms it: `RuntimeWatchdogSec=30`, see `patches/linux-6.18.29-ppp1`), `pm_wakeup_irq` empty [M]. This makes every sleep or memory experiment harder to judge.
 
 7. **Small.** U-Boot gives no random seed, so the kernel starts without address randomisation ("KASLR disabled due to lack of seed") [M].
 

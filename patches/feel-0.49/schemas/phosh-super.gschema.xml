@@ -1,0 +1,24 @@
+<schemalist>
+  <!-- Not part of the schemas in the default location, see phosh_util_get_super_settings () -->
+  <schema id="phosh-super" path="/phosh-super/">
+    <key name="pin-length" type="u">
+      <range min="0" max="32"/>
+      <default>0</default>
+      <summary>Length of the PIN</summary>
+      <description>
+        When not 0 the lock screen checks the PIN as soon as this many
+        digits were entered, without a press on the unlock button.
+        Every program that runs as the user can read this length.
+      </description>
+    </key>
+    <key name="power-double-press-app" type="s">
+      <default>''</default>
+      <summary>Application to open with a double press of the power key</summary>
+      <description>
+        Desktop file ID, e.g. that of a camera application. When the
+        screen is locked the application opens after unlocking.
+        Empty: a double press does nothing special.
+      </description>
+    </key>
+  </schema>
+</schemalist>

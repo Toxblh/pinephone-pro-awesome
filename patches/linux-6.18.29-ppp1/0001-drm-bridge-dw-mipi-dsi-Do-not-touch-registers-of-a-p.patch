@@ -1,0 +1,116 @@
+From 9e458506b6dc2c47a41d7d8f59a5da98542fa576 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sat, 26 Dec 2026 03:35:56 +0000
+Subject: [PATCH 01/38] drm/bridge: dw-mipi-dsi: Do not touch registers of a
+ powered off controller
+
+The controller is clocked and powered only from pre_enable() to
+post_disable(). A panel command or a write to the debugfs test pattern
+files outside of that time accesses a block whose bus clock is gated. On
+SoCs that also switch off its power domain, like the RK3399, such an
+access hangs the whole system.
+
+Take a runtime PM reference if the controller is in use, refuse the
+transfer if it is not. For the test pattern only store the setting then:
+dw_mipi_dsi_video_mode_config() applies it at the next pre_enable().
+---
+ drivers/gpu/drm/bridge/synopsys/dw-mipi-dsi.c | 36 ++++++++++++++++---
+ 1 file changed, 32 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/gpu/drm/bridge/synopsys/dw-mipi-dsi.c b/drivers/gpu/drm/bridge/synopsys/dw-mipi-dsi.c
+index 3e7f3ca74..f3bd46f64 100644
+--- a/drivers/gpu/drm/bridge/synopsys/dw-mipi-dsi.c
++++ b/drivers/gpu/drm/bridge/synopsys/dw-mipi-dsi.c
+@@ -504,6 +504,7 @@ static ssize_t dw_mipi_dsi_host_transfer(struct mipi_dsi_host *host,
+ 	struct dw_mipi_dsi *dsi = host_to_dsi(host);
+ 	struct mipi_dsi_packet packet;
+ 	int ret, nb_bytes;
++	bool pm_in_use;
+ 
+ 	ret = mipi_dsi_create_packet(&packet, msg);
+ 	if (ret) {
+@@ -511,29 +512,47 @@ static ssize_t dw_mipi_dsi_host_transfer(struct mipi_dsi_host *host,
+ 		return ret;
+ 	}
+ 
++	/*
++	 * Outside of pre_enable() ... post_disable() the clock is gated and the
++	 * power domain may be off. A register access would hang the bus then.
++	 */
++	ret = pm_runtime_get_if_in_use(dsi->dev);
++	if (!ret) {
++		dev_warn(dsi->dev, "transfer while powered off\n");
++		return -ESHUTDOWN;
++	}
++	/* Runtime PM may be compiled out */
++	pm_in_use = ret > 0;
++
+ 	dw_mipi_message_config(dsi, msg);
+ 	if (dsi->slave)
+ 		dw_mipi_message_config(dsi->slave, msg);
+ 
+ 	ret = dw_mipi_dsi_write(dsi, &packet);
+ 	if (ret)
+-		return ret;
++		goto out_put;
+ 	if (dsi->slave) {
+ 		ret = dw_mipi_dsi_write(dsi->slave, &packet);
+ 		if (ret)
+-			return ret;
++			goto out_put;
+ 	}
+ 
+ 	if (msg->rx_buf && msg->rx_len) {
+ 		ret = dw_mipi_dsi_read(dsi, msg);
+ 		if (ret)
+-			return ret;
++			goto out_put;
+ 		nb_bytes = msg->rx_len;
+ 	} else {
+ 		nb_bytes = packet.size;
+ 	}
+ 
+-	return nb_bytes;
++	ret = nb_bytes;
++
++out_put:
++	if (pm_in_use)
++		pm_runtime_put(dsi->dev);
++
++	return ret;
+ }
+ 
+ static const struct mipi_dsi_host_ops dw_mipi_dsi_host_ops = {
+@@ -1115,6 +1134,7 @@ static int dw_mipi_dsi_debugfs_write(void *data, u64 val)
+ 	struct debugfs_entries *vpg = data;
+ 	struct dw_mipi_dsi *dsi;
+ 	u32 mode_cfg;
++	int ret;
+ 
+ 	if (!vpg)
+ 		return -ENODEV;
+@@ -1123,6 +1143,11 @@ static int dw_mipi_dsi_debugfs_write(void *data, u64 val)
+ 
+ 	*vpg->reg = (bool)val;
+ 
++	/* When powered off, the next pre_enable() applies the new setting */
++	ret = pm_runtime_get_if_in_use(dsi->dev);
++	if (!ret)
++		return 0;
++
+ 	mode_cfg = dsi_read(dsi, DSI_VID_MODE_CFG);
+ 
+ 	if (*vpg->reg)
+@@ -1132,6 +1157,9 @@ static int dw_mipi_dsi_debugfs_write(void *data, u64 val)
+ 
+ 	dsi_write(dsi, DSI_VID_MODE_CFG, mode_cfg);
+ 
++	if (ret > 0)
++		pm_runtime_put(dsi->dev);
++
+ 	return 0;
+ }
+ 
+-- 
+2.50.1
+

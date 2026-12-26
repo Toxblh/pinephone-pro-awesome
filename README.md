@@ -15,6 +15,9 @@ parts help other phones too.
 | [linux 0001, 0002](patches/linux-6.18-pine) | double tap to wake by the touch controller itself, with the phone asleep | **experiment**: works from light sleep only; in deep sleep the chip sees the tap, the processor does not |
 | [linux 0003](patches/linux-6.18-pine) | front camera: a switch for the sensor's pixel filter, which smears detail in the dark | in use by [camera-ppp](https://github.com/Toxblh/camera-ppp) |
 | [linux 0004](patches/linux-6.18-pine) | rear camera: 60 frames a second | **experiment**, builds, never run on a phone |
+| [linux-6.18.29-ppp1](patches/linux-6.18.29-ppp1) | whole kernel series: less power with the screen dark, clean wake-ups, real battery temperature, faster USB-C | in use; of the USB-C part only a plain charger was tested |
+| [feel-0.49](patches/feel-0.49) | touch, lock screen, double press of the power key opens the camera | in use |
+| [power](power) | sleep soon after dark, paused browsers, timed wake for messages, kernel settings | in use |
 | [config](config) | see below | see below |
 
 What was found along the way, with numbers: [docs/findings.md](docs/findings.md).

@@ -1,0 +1,88 @@
+From eea5933b07d99aa1406131204425366e2d214fca Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sat, 26 Dec 2026 04:11:36 +0000
+Subject: [PATCH 32/38] usb: typec: fusb302: switch VBUS off on shutdown
+
+If a device is plugged in at a reboot, the boost converter of the PMIC
+stays on, because no driver switches it off. The boot loader and the next
+kernel then find VBUS on the port and may take it for a charger.
+
+Stop the interrupt and switch VCONN and VBUS off. TCPM still runs at this
+time, so refuse to switch them on again. The same holds for remove, where
+the port is torn down after this point.
+---
+ drivers/usb/typec/tcpm/fusb302.c | 30 +++++++++++++++++++++++++++++-
+ 1 file changed, 29 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/usb/typec/tcpm/fusb302.c b/drivers/usb/typec/tcpm/fusb302.c
+index b57645326..0cbf5aab6 100644
+--- a/drivers/usb/typec/tcpm/fusb302.c
++++ b/drivers/usb/typec/tcpm/fusb302.c
+@@ -89,7 +89,7 @@ struct fusb302_chip {
+ 	struct extcon_dev *extcon;
+ 	struct notifier_block extcon_nb;
+ 	int bc12_limit;		/* last value seen by the notifier, mA */
+-	bool stopping;		/* the driver is being removed */
++	bool stopping;		/* remove or shutdown, do not feed the port */
+ 
+ 	struct workqueue_struct *wq;
+ 	struct delayed_work bc_lvl_handler;
+@@ -924,6 +924,10 @@ static int tcpm_set_vconn(struct tcpc_dev *dev, bool on)
+ 			    FUSB_REG_SWITCHES0_VCONN_CC2;
+ 
+ 	mutex_lock(&chip->lock);
++	if (on && chip->stopping) {
++		ret = -ESHUTDOWN;
++		goto done;
++	}
+ 	if (chip->vconn_on == on) {
+ 		fusb302_log(chip, "vconn is already %s", str_on_off(on));
+ 		goto done;
+@@ -952,6 +956,10 @@ static int tcpm_set_vbus(struct tcpc_dev *dev, bool on, bool charge)
+ 	int ret = 0;
+ 
+ 	mutex_lock(&chip->lock);
++	if (on && chip->stopping) {
++		ret = -ESHUTDOWN;
++		goto done;
++	}
+ 	if (chip->vbus_on == on) {
+ 		fusb302_log(chip, "vbus is already %s", str_on_off(on));
+ 	} else {
+@@ -2111,6 +2119,25 @@ static void fusb302_remove(struct i2c_client *client)
+ 	fusb302_debugfs_exit(chip);
+ }
+ 
++/*
++ * TCPM keeps running until the reboot, and nobody would switch VBUS off after
++ * it. Boot loaders do not expect to feed the port either.
++ */
++static void fusb302_shutdown(struct i2c_client *client)
++{
++	struct fusb302_chip *chip = i2c_get_clientdata(client);
++
++	disable_irq(chip->gpio_int_n_irq);
++	cancel_delayed_work_sync(&chip->bc_lvl_handler);
++
++	mutex_lock(&chip->lock);
++	chip->stopping = true;
++	mutex_unlock(&chip->lock);
++
++	tcpm_set_vconn(&chip->tcpc_dev, false);
++	tcpm_set_vbus(&chip->tcpc_dev, false, false);
++}
++
+ static int fusb302_pm_suspend(struct device *dev)
+ {
+ 	struct fusb302_chip *chip = dev->driver_data;
+@@ -2173,6 +2200,7 @@ static struct i2c_driver fusb302_driver = {
+ 		   },
+ 	.probe = fusb302_probe,
+ 	.remove = fusb302_remove,
++	.shutdown = fusb302_shutdown,
+ 	.id_table = fusb302_i2c_device_id,
+ };
+ module_i2c_driver(fusb302_driver);
+-- 
+2.50.1
+

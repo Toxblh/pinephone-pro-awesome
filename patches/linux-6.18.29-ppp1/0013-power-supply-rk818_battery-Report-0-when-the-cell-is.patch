@@ -1,0 +1,89 @@
+From bb59e02dd7aaa7a39ca28e68b1dfe85915116c0a Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sat, 26 Dec 2026 03:42:21 +0000
+Subject: [PATCH 13/38] power: supply: rk818_battery: Report 0 % when the cell
+ is empty
+
+When the charge level is wrong, the gauge comes down to 0 % only after the
+measured voltage has been under 3.33 V for 30 seconds, and the low voltage
+interrupt prints a line only. A phone that shows some percent with an
+empty cell can so lose its power without a shutdown.
+
+Report 0 % when three updates in a row, 10 seconds or more, find no cable
+and a voltage under the power off threshold, 3.4 V here, after the drop
+from the load on the internal resistance is added back. The voltage table
+puts 0 % at the same value. The interrupt is not used for this, since a
+short peak of the load also triggers it.
+---
+ drivers/power/supply/rk818_battery.c | 34 ++++++++++++++++++++++++++++
+ 1 file changed, 34 insertions(+)
+
+diff --git a/drivers/power/supply/rk818_battery.c b/drivers/power/supply/rk818_battery.c
+index 0377be320..e57837573 100644
+--- a/drivers/power/supply/rk818_battery.c
++++ b/drivers/power/supply/rk818_battery.c
+@@ -182,6 +182,7 @@ enum bat_mode {
+ #define DEF_PWRPATH_RES			50
+ #define	WAIT_DSOC_DROP_SEC		15
+ #define	WAIT_SHTD_DROP_SEC		30
++#define	EMPTY_READINGS			3
+ #define ZERO_GAP_XSOC1			10
+ #define ZERO_GAP_XSOC2			5
+ #define ZERO_GAP_XSOC3			3
+@@ -372,6 +373,7 @@ struct rk818_battery {
+ 	bool				temp_valid;
+ 	u32				temp_jumps;
+ 	u32				temp_skip;
++	u32				empty_readings;
+ 	u32				monitor_ms;
+ 	u32				pwroff_min;
+ 	u32				adc_calib_cnt;
+@@ -2991,6 +2993,37 @@ static void rk818_bat_init_caltimer(struct rk818_battery *di)
+ 	INIT_DELAYED_WORK(&di->calib_delay_work, rk818_bat_internal_calib);
+ }
+ 
++/*
++ * The zero algorithm needs a long time to reach 0 % when the level was wrong.
++ * An empty cell has to be reported in time for a clean shutdown. Look at the
++ * voltage without the load, and several times, because a short peak of the
++ * load also pulls the voltage down.
++ */
++static void rk818_bat_check_empty(struct rk818_battery *di)
++{
++	int voltage;
++
++	/* the chip itself switches off at 2.7 V, this is a failed reading */
++	if (di->voltage_avg < 2500)
++		return;
++
++	voltage = di->voltage_avg - di->current_avg * di->bat_res / 1000;
++
++	if (di->pdata->bat_mode == MODE_MISSING || rk818_bat_chrg_online(di) ||
++	    voltage >= (int)di->pdata->pwroff_vol) {
++		di->empty_readings = 0;
++		return;
++	}
++
++	if (++di->empty_readings < EMPTY_READINGS)
++		return;
++
++	if (di->dsoc > 0)
++		BAT_INFO("cell is empty: v=%d c=%d ov=%d, soc: %d->0\n",
++			 di->voltage_avg, di->current_avg, voltage, di->dsoc);
++	di->dsoc = 0;
++}
++
+ static BLOCKING_NOTIFIER_HEAD(rk818_battery_notifier);
+ 
+ int rk818_battery_register_notifier(struct notifier_block *nb)
+@@ -3015,6 +3048,7 @@ static void rk818_battery_work(struct work_struct *work)
+ 	rk818_bat_rsoc_daemon(di);
+ 	rk818_bat_update_temperature(di);
+ 	rk818_bat_display_smooth(di);
++	rk818_bat_check_empty(di);
+ 	rk818_bat_power_supply_changed(di);
+ 	rk818_bat_save_data(di);
+ 	rk818_bat_debug_info(di);
+-- 
+2.50.1
+

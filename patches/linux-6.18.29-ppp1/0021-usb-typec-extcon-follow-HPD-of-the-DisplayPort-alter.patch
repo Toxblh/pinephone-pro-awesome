@@ -1,0 +1,106 @@
+From 5c121aa914dc3d509878ae0b6fa34a3dc5620c50 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sat, 26 Dec 2026 03:36:29 +0000
+Subject: [PATCH 21/38] usb: typec: extcon: follow HPD of the DisplayPort
+ alternate mode
+
+EXTCON_DISP_DP goes to 1 as soon as the partner accepts a DP pin
+assignment, whatever its HPD says. A dock without a monitor, or a monitor
+that is still waking up, therefore looks connected. cdn-dp then polls the
+DPCD for 5 s and gives up, and when HPD rises later nothing changes in the
+extcon, so nobody tells cdn-dp to try again.
+
+Set EXTCON_DISP_DP only while the DP status has HPD high, as the Rockchip
+vendor kernel does. The superspeed property still follows the pin
+assignment. On IRQ_HPD, which changes no state, notify the users again so
+that they check the sink and the link.
+
+The PHY falls back to USB 2 only when it is started in a DP only mode. If
+USB comes up before HPD in pin assignment C or E, the PHY starts in the
+USB mode and is initialised again with four DP lanes on DP power on. This
+is not new: the data role is set before the alternate mode is entered.
+
+ignore_hpd=1 brings back the old behaviour for a partner which does not
+report HPD.
+---
+ drivers/usb/typec/typec-extcon.c | 32 ++++++++++++++++++++++++++++++--
+ 1 file changed, 30 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/usb/typec/typec-extcon.c b/drivers/usb/typec/typec-extcon.c
+index c788cbb8e..3d180fbfe 100644
+--- a/drivers/usb/typec/typec-extcon.c
++++ b/drivers/usb/typec/typec-extcon.c
+@@ -22,6 +22,10 @@ static bool reset_on_mux;
+ module_param(reset_on_mux, bool, S_IRUGO | S_IWUSR);
+ MODULE_PARM_DESC(reset_on_mux, "Set DP=0 on each type-c mux change");
+ 
++static bool ignore_hpd;
++module_param(ignore_hpd, bool, 0644);
++MODULE_PARM_DESC(ignore_hpd, "Report DP=1 for a configured DP alt mode even without HPD");
++
+ struct typec_extcon {
+         struct device *dev;
+ 
+@@ -40,6 +44,7 @@ struct typec_extcon {
+ 	unsigned long mode;
+ 	bool has_alt;
+ 	u16 svid;
++	bool dp_hpd;
+ 	struct mutex lock;
+ };
+ 
+@@ -111,10 +116,10 @@ static void typec_extcon_sync_extcon(struct typec_extcon *tce)
+ 			break;
+ 		case TYPEC_DP_STATE_C:
+ 		case TYPEC_DP_STATE_E:
+-			has_dp = true;
++			has_dp = tce->dp_hpd || ignore_hpd;
+ 			break;
+ 		case TYPEC_DP_STATE_D:
+-			has_dp = true;
++			has_dp = tce->dp_hpd || ignore_hpd;
+ 			fallthrough;
+ 		case TYPEC_STATE_USB:
+ 			prop_ss.intval = 1;
+@@ -152,7 +157,13 @@ static int typec_extcon_mux_set(struct typec_mux_dev *mux,
+ 				struct typec_mux_state *state)
+ {
+         struct typec_extcon *tce = typec_mux_get_drvdata(mux);
++	struct typec_displayport_data *dp_data = NULL;
+ 	struct typec_altmode *alt = state->alt;
++	bool irq_hpd = false;
++	int dp_before;
++
++	if (alt && alt->svid == USB_TYPEC_DP_SID && state->mode >= TYPEC_STATE_MODAL)
++		dp_data = state->data;
+ 
+ 	dev_dbg(tce->dev, "MUX SET: state->mode=%lu\n", state->mode);
+ 	if (alt)
+@@ -169,7 +180,24 @@ static int typec_extcon_mux_set(struct typec_mux_dev *mux,
+ 	tce->mode = state->mode;
+ 	tce->has_alt = alt != NULL;
+ 	tce->svid = alt ? alt->svid : 0;
++	/* Without a status there is nothing to tell that HPD is low */
++	tce->dp_hpd = true;
++	if (dp_data) {
++		tce->dp_hpd = dp_data->status & DP_STATUS_HPD_STATE;
++		irq_hpd = dp_data->status & DP_STATUS_IRQ_HPD;
++	}
++
++	dp_before = extcon_get_state(tce->extcon, EXTCON_DISP_DP);
+ 	typec_extcon_sync_extcon(tce);
++
++	/*
++	 * IRQ_HPD changes no state, but the DP driver has to look at the sink
++	 * again: a monitor may have come or gone behind a hub, or the link may
++	 * need a new training.
++	 */
++	if (irq_hpd && dp_before > 0 &&
++	    extcon_get_state(tce->extcon, EXTCON_DISP_DP) > 0)
++		extcon_sync(tce->extcon, EXTCON_DISP_DP);
+ 	mutex_unlock(&tce->lock);
+ 
+         return 0;
+-- 
+2.50.1
+

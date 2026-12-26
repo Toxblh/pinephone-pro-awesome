@@ -1,0 +1,155 @@
+From 4dc204860a550d96cd66ceaa4d0315403c645bbc Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sat, 26 Dec 2026 04:11:35 +0000
+Subject: [PATCH 31/38] usb: typec: fusb302: do not wait for BC1.2 before PD
+ starts
+
+For a charger with default Rp tcpm_get_current_limit() polls the extcon
+until BC1.2 detection has a result, for 1 s at most, and sleeps for 50 ms
+even if the result is there. It runs in the TCPM thread before the PD
+receiver is on. A PD charger with default Rp sends its first capabilities
+in this time, gets no GoodCRC, and may give up or send a hard reset.
+
+Return what is known at once. If the type of the charger is not known the
+limit is 0, as it was after the timeout. Listen to the extcon and report
+the result to TCPM when it comes.
+---
+ drivers/usb/typec/tcpm/fusb302.c | 81 ++++++++++++++++++++++++--------
+ 1 file changed, 61 insertions(+), 20 deletions(-)
+
+diff --git a/drivers/usb/typec/tcpm/fusb302.c b/drivers/usb/typec/tcpm/fusb302.c
+index 41094e5c2..b57645326 100644
+--- a/drivers/usb/typec/tcpm/fusb302.c
++++ b/drivers/usb/typec/tcpm/fusb302.c
+@@ -87,6 +87,9 @@ struct fusb302_chip {
+ 	struct gpio_desc *gpio_int_n;
+ 	int gpio_int_n_irq;
+ 	struct extcon_dev *extcon;
++	struct notifier_block extcon_nb;
++	int bc12_limit;		/* last value seen by the notifier, mA */
++	bool stopping;		/* the driver is being removed */
+ 
+ 	struct workqueue_struct *wq;
+ 	struct delayed_work bc_lvl_handler;
+@@ -523,46 +526,82 @@ static int tcpm_get_vbus(struct tcpc_dev *dev)
+ 	return ret;
+ }
+ 
++/* Current limit in mA from BC1.2 detection, 0 if the charger is not known */
++static int fusb302_get_bc12_limit(struct fusb302_chip *chip)
++{
++	if (extcon_get_state(chip->extcon, EXTCON_CHG_USB_DCP) == 1)
++		return 2000;
++
++	if (extcon_get_state(chip->extcon, EXTCON_CHG_USB_CDP) == 1 ||
++	    extcon_get_state(chip->extcon, EXTCON_CHG_USB_ACA) == 1)
++		return 1500;
++
++	if (extcon_get_state(chip->extcon, EXTCON_CHG_USB_SDP) == 1)
++		return 500;
++
++	return 0;
++}
++
++static int fusb302_extcon_notifier(struct notifier_block *nb,
++				   unsigned long event, void *data)
++{
++	struct fusb302_chip *chip = container_of(nb, struct fusb302_chip,
++						 extcon_nb);
++	int limit = fusb302_get_bc12_limit(chip);
++
++	/* The extcon also reports the roles and DP, set by TCPM itself */
++	if (xchg(&chip->bc12_limit, limit) != limit)
++		tcpm_current_limit_change(chip->tcpm_port);
++
++	return NOTIFY_OK;
++}
++
+ static int tcpm_get_current_limit(struct tcpc_dev *dev)
+ {
+ 	struct fusb302_chip *chip = container_of(dev, struct fusb302_chip,
+ 						 tcpc_dev);
+-	int current_limit = 0;
+-	unsigned long timeout;
++	int ret;
++
++	mutex_lock(&chip->lock);
+ 
+ 	/*
+ 	 * To avoid cycles in OF dependencies, we get extcon when necessary
+ 	 * outside of probe function.
+ 	 */
+-	if (of_property_read_bool(chip->dev->of_node, "extcon") && !chip->extcon) {
++	if (!chip->extcon && of_property_present(chip->dev->of_node, "extcon")) {
+ 		chip->extcon = extcon_get_edev_by_phandle(chip->dev, 0);
+ 		if (IS_ERR(chip->extcon))
+ 			chip->extcon = NULL;
+ 	}
+ 
+-	if (!chip->extcon)
+-		return 0;
+-
+ 	/*
+-	 * USB2 Charger detection may still be in progress when we get here,
+-	 * this can take upto 600ms, wait 1000ms max.
++	 * BC1.2 detection starts when VBUS comes and takes up to a second. Do
++	 * not wait for it here, or the first Source_Capabilities are missed.
++	 * The notifier tells TCPM about the result.
+ 	 */
+-	timeout = jiffies + msecs_to_jiffies(1000);
+-	do {
+-		if (extcon_get_state(chip->extcon, EXTCON_CHG_USB_SDP) == 1)
+-			current_limit = 500;
++	if (chip->extcon && !chip->extcon_nb.notifier_call && !chip->stopping) {
++		chip->extcon_nb.notifier_call = fusb302_extcon_notifier;
++		ret = extcon_register_notifier_all(chip->extcon, &chip->extcon_nb);
++		if (ret < 0) {
++			fusb302_log(chip, "cannot register extcon notifier, ret=%d", ret);
++			chip->extcon_nb.notifier_call = NULL;
++		}
++	}
+ 
+-		if (extcon_get_state(chip->extcon, EXTCON_CHG_USB_CDP) == 1 ||
+-		    extcon_get_state(chip->extcon, EXTCON_CHG_USB_ACA) == 1)
+-			current_limit = 1500;
++	mutex_unlock(&chip->lock);
+ 
+-		if (extcon_get_state(chip->extcon, EXTCON_CHG_USB_DCP) == 1)
+-			current_limit = 2000;
++	return chip->extcon ? fusb302_get_bc12_limit(chip) : 0;
++}
+ 
+-		msleep(50);
+-	} while (current_limit == 0 && time_before(jiffies, timeout));
++static void fusb302_extcon_exit(struct fusb302_chip *chip)
++{
++	/* TCPM is still running, do not let it register the notifier again */
++	mutex_lock(&chip->lock);
++	chip->stopping = true;
++	mutex_unlock(&chip->lock);
+ 
+-	return current_limit;
++	if (chip->extcon_nb.notifier_call)
++		extcon_unregister_notifier_all(chip->extcon, &chip->extcon_nb);
+ }
+ 
+ static int fusb302_set_src_current(struct fusb302_chip *chip,
+@@ -2048,6 +2087,7 @@ static int fusb302_probe(struct i2c_client *client)
+ 	return ret;
+ 
+ tcpm_unregister_port:
++	fusb302_extcon_exit(chip);
+ 	tcpm_unregister_port(chip->tcpm_port);
+ 	fwnode_handle_put(chip->tcpc_dev.fwnode);
+ destroy_workqueue:
+@@ -2064,6 +2104,7 @@ static void fusb302_remove(struct i2c_client *client)
+ 	disable_irq_wake(chip->gpio_int_n_irq);
+ 	free_irq(chip->gpio_int_n_irq, chip);
+ 	cancel_delayed_work_sync(&chip->bc_lvl_handler);
++	fusb302_extcon_exit(chip);
+ 	tcpm_unregister_port(chip->tcpm_port);
+ 	fwnode_handle_put(chip->tcpc_dev.fwnode);
+ 	destroy_workqueue(chip->wq);
+-- 
+2.50.1
+

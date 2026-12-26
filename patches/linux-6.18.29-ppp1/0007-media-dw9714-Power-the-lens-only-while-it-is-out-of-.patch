@@ -1,0 +1,201 @@
+From 0375d9f1d6e2df8ffedb56a6db1d5d999fda1dff Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sat, 26 Dec 2026 03:37:34 +0000
+Subject: [PATCH 07/38] media: dw9714: Power the lens only while it is out of
+ its rest position
+
+The driver keeps the chip powered for as long as a program has the subdev
+open. libcamera opens the lens when it lists the cameras and does not
+close it again, so with a media session manager like WirePlumber running
+the lens is powered from login to shutdown. If its supply is shared with
+the image sensors, as on the PinePhone Pro, all of the camera is.
+
+The current through the coil moves the lens. At position 0 there is no
+current, so nothing is lost without power. Take the runtime PM reference
+when the focus leaves 0 and release it when it is back at 0. Use a delay
+of one second for autofocus sweeps that pass 0.
+
+As before the lens returns to its rest position in small steps after the
+last user has closed the subdev, also if the program crashed. The focus
+control then reads 0: the control framework would ignore a request for
+the old position otherwise.
+---
+ drivers/media/i2c/dw9714.c | 100 +++++++++++++++++++++++++++++++------
+ 1 file changed, 86 insertions(+), 14 deletions(-)
+
+diff --git a/drivers/media/i2c/dw9714.c b/drivers/media/i2c/dw9714.c
+index 3288de539..40488bdd5 100644
+--- a/drivers/media/i2c/dw9714.c
++++ b/drivers/media/i2c/dw9714.c
+@@ -26,6 +26,8 @@
+  */
+ #define DW9714_CTRL_STEPS	16
+ #define DW9714_CTRL_DELAY_US	1000
++/* An autofocus sweep may pass 0, do not cut the power in the middle of it */
++#define DW9714_AUTOSUSPEND_MS	1000
+ /*
+  * S[3:2] = 0x00, codes per step for "Linear Slope Control"
+  * S[1:0] = 0x00, step period
+@@ -40,6 +42,10 @@ struct dw9714_device {
+ 	u16 current_val;
+ 	struct regulator *vcc;
+ 	struct gpio_desc *powerdown_gpio;
++	struct v4l2_ctrl *focus;
++	/* Both protected by the lock of the control handler */
++	unsigned int users;
++	bool powered;
+ };
+ 
+ static inline struct dw9714_device *to_dw9714_vcm(struct v4l2_ctrl *ctrl)
+@@ -74,12 +80,67 @@ static int dw9714_t_focus_vcm(struct dw9714_device *dw9714_dev, u16 val)
+ 	return dw9714_i2c_write(client, DW9714_VAL(val, DW9714_DEFAULT_S));
+ }
+ 
++/* Move the lens back to its rest position in small steps, to avoid noise */
++static void dw9714_ramp_down(struct dw9714_device *dw9714_dev)
++{
++	struct i2c_client *client = v4l2_get_subdevdata(&dw9714_dev->sd);
++	int ret, val;
++
++	for (val = dw9714_dev->current_val & ~(DW9714_CTRL_STEPS - 1);
++	     val >= 0; val -= DW9714_CTRL_STEPS) {
++		ret = dw9714_i2c_write(client,
++				       DW9714_VAL(val, DW9714_DEFAULT_S));
++		if (ret)
++			dev_err_once(&client->dev, "%s I2C failure: %d\n",
++				     __func__, ret);
++		usleep_range(DW9714_CTRL_DELAY_US, DW9714_CTRL_DELAY_US + 10);
++	}
++}
++
++/*
++ * The coil needs power only to hold the lens away from its rest position,
++ * which is 0. The chip is powered exactly for that time.
++ */
++static int dw9714_set_focus(struct dw9714_device *dev_vcm, u16 val)
++{
++	struct device *dev = dev_vcm->sd.dev;
++	bool was_powered = dev_vcm->powered;
++	int ret;
++
++	if (!val) {
++		if (!was_powered)
++			return 0;
++
++		/* Without power the lens goes to 0 even if the write fails */
++		dw9714_t_focus_vcm(dev_vcm, 0);
++		dev_vcm->powered = false;
++		pm_runtime_put_autosuspend(dev);
++		return 0;
++	}
++
++	if (!was_powered) {
++		ret = pm_runtime_resume_and_get(dev);
++		if (ret < 0)
++			return ret;
++		dev_vcm->powered = true;
++	}
++
++	ret = dw9714_t_focus_vcm(dev_vcm, val);
++	if (ret && !was_powered) {
++		dev_vcm->current_val = 0;
++		dev_vcm->powered = false;
++		pm_runtime_put_autosuspend(dev);
++	}
++
++	return ret;
++}
++
+ static int dw9714_set_ctrl(struct v4l2_ctrl *ctrl)
+ {
+ 	struct dw9714_device *dev_vcm = to_dw9714_vcm(ctrl);
+ 
+ 	if (ctrl->id == V4L2_CID_FOCUS_ABSOLUTE)
+-		return dw9714_t_focus_vcm(dev_vcm, ctrl->val);
++		return dw9714_set_focus(dev_vcm, ctrl->val);
+ 
+ 	return -EINVAL;
+ }
+@@ -90,12 +151,26 @@ static const struct v4l2_ctrl_ops dw9714_vcm_ctrl_ops = {
+ 
+ static int dw9714_open(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
+ {
+-	return pm_runtime_resume_and_get(sd->dev);
++	struct dw9714_device *dw9714_dev = sd_to_dw9714_vcm(sd);
++
++	v4l2_ctrl_lock(dw9714_dev->focus);
++	dw9714_dev->users++;
++	v4l2_ctrl_unlock(dw9714_dev->focus);
++
++	return 0;
+ }
+ 
+ static int dw9714_close(struct v4l2_subdev *sd, struct v4l2_subdev_fh *fh)
+ {
+-	pm_runtime_put(sd->dev);
++	struct dw9714_device *dw9714_dev = sd_to_dw9714_vcm(sd);
++
++	/* Do not hold the lens for a program that is gone */
++	v4l2_ctrl_lock(dw9714_dev->focus);
++	if (!--dw9714_dev->users && dw9714_dev->powered) {
++		dw9714_ramp_down(dw9714_dev);
++		__v4l2_ctrl_s_ctrl(dw9714_dev->focus, 0);
++	}
++	v4l2_ctrl_unlock(dw9714_dev->focus);
+ 
+ 	return 0;
+ }
+@@ -129,8 +204,9 @@ static int dw9714_init_controls(struct dw9714_device *dev_vcm)
+ 
+ 	v4l2_ctrl_handler_init(hdl, 1);
+ 
+-	v4l2_ctrl_new_std(hdl, ops, V4L2_CID_FOCUS_ABSOLUTE,
+-			  0, DW9714_MAX_FOCUS_POS, DW9714_FOCUS_STEPS, 0);
++	dev_vcm->focus = v4l2_ctrl_new_std(hdl, ops, V4L2_CID_FOCUS_ABSOLUTE,
++					   0, DW9714_MAX_FOCUS_POS,
++					   DW9714_FOCUS_STEPS, 0);
+ 
+ 	if (hdl->error)
+ 		dev_err(dev_vcm->sd.dev, "%s fail error: 0x%x\n",
+@@ -208,6 +284,8 @@ static int dw9714_probe(struct i2c_client *client)
+ 		goto err_cleanup;
+ 
+ 	pm_runtime_set_active(&client->dev);
++	pm_runtime_set_autosuspend_delay(&client->dev, DW9714_AUTOSUSPEND_MS);
++	pm_runtime_use_autosuspend(&client->dev);
+ 	pm_runtime_enable(&client->dev);
+ 	pm_runtime_idle(&client->dev);
+ 
+@@ -227,6 +305,7 @@ static void dw9714_remove(struct i2c_client *client)
+ 	struct dw9714_device *dw9714_dev = sd_to_dw9714_vcm(sd);
+ 	int ret;
+ 
++	pm_runtime_dont_use_autosuspend(&client->dev);
+ 	pm_runtime_disable(&client->dev);
+ 	if (!pm_runtime_status_suspended(&client->dev)) {
+ 		ret = dw9714_power_down(dw9714_dev);
+@@ -249,19 +328,12 @@ static int __maybe_unused dw9714_vcm_suspend(struct device *dev)
+ 	struct i2c_client *client = to_i2c_client(dev);
+ 	struct v4l2_subdev *sd = i2c_get_clientdata(client);
+ 	struct dw9714_device *dw9714_dev = sd_to_dw9714_vcm(sd);
+-	int ret, val;
++	int ret;
+ 
+ 	if (pm_runtime_suspended(&client->dev))
+ 		return 0;
+ 
+-	for (val = dw9714_dev->current_val & ~(DW9714_CTRL_STEPS - 1);
+-	     val >= 0; val -= DW9714_CTRL_STEPS) {
+-		ret = dw9714_i2c_write(client,
+-				       DW9714_VAL(val, DW9714_DEFAULT_S));
+-		if (ret)
+-			dev_err_once(dev, "%s I2C failure: %d", __func__, ret);
+-		usleep_range(DW9714_CTRL_DELAY_US, DW9714_CTRL_DELAY_US + 10);
+-	}
++	dw9714_ramp_down(dw9714_dev);
+ 
+ 	ret = dw9714_power_down(dw9714_dev);
+ 	if (ret)
+-- 
+2.50.1
+

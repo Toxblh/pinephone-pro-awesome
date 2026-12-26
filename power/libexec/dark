@@ -1,0 +1,551 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""ppp-power-dark: what happens while the screen is dark. A user service.
+
+Screen dark: pause the heavy programs, then sleep, unless something needs the phone awake.
+Screen lit:  continue the programs at once.
+Everything waits for events. The one repeated timer runs only during a file transfer.
+"""
+import ctypes
+import fnmatch
+import glob
+import os
+import re
+import signal
+import socket
+import struct
+import sys
+import time
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from common import Config, Gio, GLib, absent, after, call, get, log, path, read  # noqa: E402
+
+RUNTIME = os.environ.get("XDG_RUNTIME_DIR", "/run/user/%d" % os.getuid())
+FROZEN = RUNTIME + "/ppp-power-frozen"          # names of paused units, written before they are paused
+QUIET = path("/run/ppp-doze/quiet")             # the clock woke the phone, the screen stays dark
+HELPER = path("/run/ppp-power/sock")
+RECHECK = 60
+SUSPEND = 4                                     # gnome-session: flag "do not suspend"
+# never paused, whatever the settings say
+NEVER = ("at-spi", "keyring", "osk", "stevia", "squeekboard", "calls", "phosh", "phoc", "clocks", "alarm",
+         "antispam", "settingsdaemon", "portal")
+SYSTEMD = ("org.freedesktop.systemd1", "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager")
+LOGIND = ("org.freedesktop.login1", "/org/freedesktop/login1", "org.freedesktop.login1.Manager")
+SESSION = ("org.gnome.SessionManager", "/org/gnome/SessionManager", "org.gnome.SessionManager")
+SAVER = ("org.gnome.ScreenSaver", "/org/gnome/ScreenSaver", "org.gnome.ScreenSaver")
+UPOWER = ("org.freedesktop.UPower", "/org/freedesktop/UPower", "org.freedesktop.UPower")
+NM = ("org.freedesktop.NetworkManager", "/org/freedesktop/NetworkManager", "org.freedesktop.NetworkManager")
+MM = "org.freedesktop.ModemManager1"
+OBJECTS = "org.freedesktop.DBus.ObjectManager"
+PROPS = "org.freedesktop.DBus.Properties"
+
+
+# --- pausing programs
+
+def app_id(unit):
+    """app-gnome-firefox\\x2desr-1234.scope -> firefox-esr; None if it is not a program's unit."""
+    m = re.fullmatch(r"app-(?:(?:[^-]+)-)?([^-@]+)(?:-[^-@]+\.scope|@[^@]*\.service|\.service)", unit)
+    return re.sub(r"\\x([0-9a-f]{2})", lambda x: chr(int(x[1], 16)), m[1]) if m else None
+
+
+def freezable(unit, patterns):
+    app = app_id(unit)
+    if not app or any(word in app.lower() for word in NEVER):
+        return False
+    return any(fnmatch.fnmatchcase(app.lower(), p.lower()) for p in patterns)
+
+
+def write_frozen(units):
+    if not units:
+        try:
+            os.unlink(FROZEN)
+        except FileNotFoundError:
+            pass
+        return
+    with open(FROZEN + ".new", "w") as f:
+        f.write("\n".join(units) + "\n")
+    os.replace(FROZEN + ".new", FROZEN)
+
+
+def freeze(bus, patterns):
+    units = [u[0] for u in call(bus, *SYSTEMD, "ListUnitsByPatterns",
+                                GLib.Variant("(asas)", (["active"], ["app-*"])))[0]]
+    units = [u for u in units if freezable(u, patterns)]
+    old = (read(FROZEN) or "").split("\n") if os.path.exists(FROZEN) else []
+    new = [u for u in units if u not in old]
+    if not new:
+        return
+    write_frozen([u for u in old if u] + new)
+    for unit in new:
+        try:
+            call(bus, *SYSTEMD, "FreezeUnit", GLib.Variant("(s)", (unit,)))
+            log("paused", unit)
+        except GLib.Error as e:
+            log("cannot pause", unit, e.message)
+
+
+def thaw_by_hand(bus, unit):
+    """systemd did not do it: write to the unit's control group, which belongs to the user."""
+    obj = call(bus, *SYSTEMD, "GetUnit", GLib.Variant("(s)", (unit,)))[0]
+    kind = "Scope" if unit.endswith(".scope") else "Service"
+    group = get(bus, SYSTEMD[0], obj, "org.freedesktop.systemd1." + kind, "ControlGroup")
+    if group:
+        with open(path("/sys/fs/cgroup" + group + "/cgroup.freeze"), "w") as f:
+            f.write("0")
+
+
+def thaw(bus):
+    """Continue everything that was paused. True if nothing is left."""
+    left = []
+    for unit in filter(None, (read(FROZEN) or "").split("\n")):
+        try:
+            call(bus, *SYSTEMD, "ThawUnit", GLib.Variant("(s)", (unit,)))
+        except GLib.Error as e:
+            if Gio.DBusError.get_remote_error(e) == "org.freedesktop.systemd1.NoSuchUnit":
+                continue                        # the program has ended
+            log("cannot continue", unit, e.message)
+            try:
+                thaw_by_hand(bus, unit)
+            except (GLib.Error, OSError) as e2:
+                log("  nor by hand:", e2)
+            left.append(unit)                   # ask systemd again, so that its own record is right too
+    write_frozen(left)
+    return not left
+
+
+# --- sound
+
+def pcm_states(kind):
+    for f in glob.glob(path(f"/proc/asound/card*/pcm*{kind}/sub*/status")):
+        text = read(f) or "closed"
+        yield text.split("\n")[0].replace("state:", "").strip()
+
+
+def pcm_running():
+    idle = ("closed", "OPEN", "SETUP", "PREPARED", "PAUSED", "SUSPENDED", "DISCONNECTED")
+    return any(s not in idle for s in pcm_states("[pc]"))
+
+
+class SoundWatch:
+    """The kernel says when a sound device is opened or closed, so nobody has to poll."""
+    CLOSE, OPEN = 0x08 | 0x10, 0x20             # IN_CLOSE, IN_OPEN
+
+    def __init__(self, func):
+        self.func, self.fd, self.source = func, -1, 0
+        self.libc = ctypes.CDLL(None, use_errno=True)
+
+    def start(self):
+        if self.fd >= 0:
+            return
+        fd = self.libc.inotify_init1(os.O_NONBLOCK | os.O_CLOEXEC)
+        if fd < 0:
+            return log("no inotify: the end of sound will not be noticed")
+        if self.libc.inotify_add_watch(fd, path("/dev/snd").encode(), self.CLOSE | self.OPEN) < 0:
+            return os.close(fd)                 # no sound card
+        self.fd = fd
+        self.source = GLib.unix_fd_add_full(GLib.PRIORITY_DEFAULT, fd, GLib.IOCondition.IN, self.ready)
+
+    def stop(self):
+        if self.fd >= 0:
+            GLib.source_remove(self.source)
+            os.close(self.fd)
+            self.fd = -1
+
+    def ready(self, fd, _cond):
+        data, pos, pcm = os.read(fd, 4096), 0, False
+        while pos + 16 <= len(data):
+            size = struct.unpack_from("iIII", data, pos)[3]
+            pcm = pcm or data[pos + 16:pos + 16 + size].startswith(b"pcm")
+            pos += 16 + size
+        if pcm:
+            self.func()
+        return True
+
+
+# --- the root helper
+
+class Helper:
+    """A socket to the root helper. If this program dies the socket closes and the helper undoes its work."""
+
+    def __init__(self, notice):
+        self.notice, self.sock, self.state, self.source, self.tries, self.timer = notice, None, "lit", 0, 0, 0
+
+    def send(self, state):
+        self.state = state
+        if not self.sock and not self.connect():
+            return
+        try:
+            self.sock.send(state.encode() + b"\n")
+        except OSError:
+            self.lost()
+
+    def connect(self):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC)
+        s.setblocking(False)
+        try:
+            s.connect(HELPER)
+        except OSError:
+            s.close()
+            return False
+        self.sock, self.tries = s, 0
+        self.source = GLib.unix_fd_add_full(GLib.PRIORITY_DEFAULT, s.fileno(),
+                                            GLib.IOCondition.IN | GLib.IOCondition.HUP, self.ready)
+        return True
+
+    def ready(self, _fd, _cond):
+        try:
+            data = self.sock.recv(256)
+        except BlockingIOError:
+            return True
+        except OSError:
+            data = b""
+        if not data:
+            self.source = 0
+            self.lost()
+            return False
+        for line in data.decode(errors="replace").split():
+            self.notice(line)
+        return True
+
+    def lost(self):
+        if self.source:
+            GLib.source_remove(self.source)
+        self.source = 0
+        if self.sock:
+            self.sock.close()
+        self.sock = None
+        self.retry()
+
+    def retry(self):
+        # a few single tries; after that the next change of the screen tries again
+        if self.tries < 4 and not self.timer:
+            self.timer = after(2 * 3 ** self.tries, self.again)
+            self.tries += 1
+
+    def again(self):
+        self.timer = 0
+        if self.sock:
+            return
+        if self.connect():
+            self.send(self.state)
+        else:
+            self.retry()
+
+
+# --- the service
+
+class Dark:
+    def __init__(self, conf, ses, sysb):
+        self.conf, self.ses, self.sysb = conf, ses, sysb
+        self.delay = conf.number("SLEEP_DELAY", 10, 3600)
+        self.freeze_delay = conf.number("FREEZE_DELAY", 1, 3600)
+        self.window = conf.number("DOZE_WINDOW", 10, 300)
+        self.net_limit = conf.number("TRANSFER_NET_KBPS", 1, 10 ** 6) * 1000
+        self.disk_limit = conf.number("TRANSFER_DISK_KBPS", 1, 10 ** 6) * 1000
+        self.apps = conf.values["FREEZE_APPS"].split() if conf.on("FREEZE") else []
+        self.dark, self.timer, self.freeze_timer, self.thaw_timer, self.sound_timer = False, 0, 0, 0, 0
+        self.cookie, self.errors, self.reason, self.subs = 0, 0, None, []
+        self.sample = None
+        self.helper = Helper(self.notice)
+        self.sound = SoundWatch(self.sound_changed)
+        self.notice_id = 0
+
+    # the state of the screen
+
+    def set_dark(self, dark):
+        if dark == self.dark:
+            return
+        self.dark = dark
+        self.reason, self.errors = None, 0
+        self.stop_timers()
+        if not dark:
+            self.continue_apps()
+            self.release()
+            self.sound.stop()
+            for bus, sub in self.subs:
+                bus.signal_unsubscribe(sub)
+            self.subs = []
+            self.helper.send("lit")
+            return
+        self.sound.start()
+        self.subscribe()
+        self.tell_helper()
+        if self.apps:
+            self.freeze_timer = after(self.freeze_delay, self.freeze_now)
+        self.arm(self.delay)
+
+    def stop_timers(self):
+        for name in ("timer", "freeze_timer", "sound_timer"):
+            if getattr(self, name):
+                GLib.source_remove(getattr(self, name))
+            setattr(self, name, 0)
+
+    def continue_apps(self):
+        self.thaw_timer = 0
+        if not self.dark and not thaw(self.ses):
+            self.thaw_timer = self.thaw_timer or after(2, self.continue_apps)
+
+    def tell_helper(self):
+        self.sound_timer = 0
+        if self.dark:
+            quiet = all(s == "closed" for s in pcm_states("p")) and not self.quietly(self.bluetooth_plays)
+            self.helper.send("dark" if quiet else "dark-sound")
+
+    def sound_changed(self):
+        # a sound device was opened or closed; wait a moment until its state is settled
+        if not self.sound_timer:
+            self.sound_timer = after(1, self.tell_helper)
+        self.wake()
+
+    # events that may have removed a reason to stay awake
+
+    def subscribe(self):
+        def on(bus, name, iface, sig, obj=None, arg0=None):
+            self.subs.append((bus, bus.signal_subscribe(name, iface, sig, obj, arg0, 0, lambda *a: self.wake())))
+        on(self.sysb, UPOWER[0], PROPS, "PropertiesChanged", UPOWER[1])
+        on(self.sysb, LOGIND[0], PROPS, "PropertiesChanged", LOGIND[1])
+        on(self.sysb, LOGIND[0], LOGIND[2], "SessionRemoved", LOGIND[1])
+        on(self.sysb, NM[0], PROPS, "PropertiesChanged", NM[1])
+        on(self.sysb, MM, MM + ".Modem.Voice", "CallDeleted")
+        on(self.ses, SESSION[0], SESSION[2], "InhibitorRemoved", SESSION[1])
+        self.subs.append((self.sysb, self.sysb.signal_subscribe(
+            "org.bluez", PROPS, "PropertiesChanged", None, "org.bluez.MediaTransport1", 0,
+            lambda *a: self.sound_changed())))
+        self.subs.append((self.sysb, self.sysb.signal_subscribe(
+            LOGIND[0], LOGIND[2], "PrepareForSleep", LOGIND[1], None, 0, self.prepare_for_sleep)))
+
+    def wake(self):
+        if self.dark and not self.timer:
+            self.arm(self.delay)
+
+    def arm(self, seconds):
+        if self.timer:
+            GLib.source_remove(self.timer)
+        self.take_sample()
+        self.timer = after(seconds, self.decide)
+
+    def prepare_for_sleep(self, _c, _s, _p, _i, _sig, args):
+        if args.unpack()[0]:
+            if self.timer:
+                GLib.source_remove(self.timer)
+                self.timer = 0
+        elif self.dark:                         # awake again, screen still dark
+            self.arm(self.window if os.path.exists(QUIET) else self.delay)
+
+    # reasons to stay awake
+
+    @staticmethod
+    def quietly(check):
+        """The answer of a check; "no" if the program asked is not running."""
+        try:
+            return check()
+        except GLib.Error as e:
+            if absent(e):
+                return False
+            raise
+
+    def bluetooth_plays(self):
+        objects = call(self.sysb, "org.bluez", "/", OBJECTS, "GetManagedObjects")[0]
+        return any(o.get("org.bluez.MediaTransport1", {}).get("State") in ("active", "pending")
+                   for o in objects.values())
+
+    def in_call(self):
+        for obj, o in call(self.sysb, MM, "/org/freedesktop/ModemManager1", OBJECTS, "GetManagedObjects")[0].items():
+            for c in o.get(MM + ".Modem.Voice", {}).get("Calls", []):
+                if get(self.sysb, MM, c, MM + ".Call", "State") != 7:       # 7: ended
+                    return True
+        return False
+
+    def remote_session(self):
+        for s in call(self.sysb, *LOGIND, "ListSessions")[0]:
+            try:
+                if get(self.sysb, LOGIND[0], s[4], "org.freedesktop.login1.Session", "Remote") and \
+                   get(self.sysb, LOGIND[0], s[4], "org.freedesktop.login1.Session", "State") != "closing":
+                    return True
+            except GLib.Error as e:
+                if "UnknownObject" not in str(Gio.DBusError.get_remote_error(e)):   # it has just ended
+                    raise
+        return False
+
+    def hotspot(self):
+        for dev in call(self.sysb, *NM, "GetDevices")[0]:
+            try:
+                if get(self.sysb, NM[0], dev, NM[2] + ".Device.Wireless", "Mode") == 3:
+                    return True
+            except GLib.Error as e:
+                if absent(e) or "Timeout" in str(Gio.DBusError.get_remote_error(e)):
+                    raise                       # other errors: not a Wi-Fi device
+        return False
+
+    def obex(self):
+        objects = call(self.ses, "org.bluez.obex", "/", OBJECTS, "GetManagedObjects")[0]
+        return any(o.get("org.bluez.obex.Transfer1", {}).get("Status") in ("active", "queued")
+                   for o in objects.values())
+
+    @staticmethod
+    def counters():
+        net = disk = 0
+        for d in glob.glob(path("/sys/class/net/*")):
+            if os.path.basename(d) != "lo":
+                net += sum(int(read(f"{d}/statistics/{n}_bytes", "0")) for n in ("rx", "tx"))
+        for d in glob.glob(path("/sys/block/*")):
+            if os.path.basename(d).startswith(("mmcblk", "sd", "nvme")):
+                stat = (read(d + "/stat") or "").split()
+                disk += int(stat[6]) * 512 if len(stat) > 6 else 0
+        return time.monotonic(), net, disk
+
+    def take_sample(self):
+        self.sample = self.counters()
+
+    def transfer(self):
+        (t0, n0, d0), (t1, n1, d1) = self.sample, self.counters()
+        t = max(t1 - t0, 0.001)
+        return (n1 - n0) / t > self.net_limit or (d1 - d0) / t > self.disk_limit
+
+    def busy(self):
+        """Things this program itself has to look for."""
+        checks = (("sound", pcm_running), ("bluetooth sound", self.bluetooth_plays), ("call", self.in_call),
+                  ("ssh session", self.remote_session), ("hotspot", self.hotspot),
+                  ("bluetooth transfer", self.obex), ("transfer", self.transfer))
+        for name, check in checks:
+            if self.quietly(check):
+                return name
+        return None
+
+    def inhibited(self):
+        if self.quietly(lambda: call(self.ses, *SESSION, "IsInhibited", GLib.Variant("(u)", (SUSPEND,)))[0]):
+            return "inhibitor"
+        if "sleep" in get(self.sysb, *LOGIND, "BlockInhibited").split(":"):
+            return "inhibitor (logind)"
+        return None
+
+    # our own inhibitor: it also keeps the desktop's slower sleep timer from cutting an ssh session or a transfer
+
+    def hold(self, reason):
+        if not self.cookie:
+            self.cookie = self.quietly(lambda: call(self.ses, *SESSION, "Inhibit", GLib.Variant(
+                "(susu)", ("ppp-power", 0, reason, SUSPEND)))[0]) or 0
+
+    def release(self):
+        if self.cookie:
+            try:
+                call(self.ses, *SESSION, "Uninhibit", GLib.Variant("(u)", (self.cookie,)))
+            except GLib.Error as e:
+                log("cannot drop the inhibitor:", e.message)
+            self.cookie = 0
+
+    # decisions
+
+    def freeze_now(self):
+        self.freeze_timer = 0
+        try:
+            if not self.busy() and not self.inhibited():
+                freeze(self.ses, self.apps)
+        except GLib.Error as e:
+            log("nothing paused:", e.message)
+
+    def decide(self):
+        self.timer = 0
+        try:
+            again = self.try_sleep()
+            self.errors = 0
+        except GLib.Error as e:                 # not sure means: stay awake, ask again later and later
+            log("not going to sleep:", e.message)
+            again = min(RECHECK * 2 ** self.errors, 3600)
+            self.errors += 1
+        if self.dark and again and not self.timer:
+            self.arm(again)
+
+    def try_sleep(self):
+        """Sleep if nothing speaks against it. Returns seconds until the next look, 0: wait for an event."""
+        reason = self.busy()
+        if self.cookie and not reason:          # it has ended; let the session forget our inhibitor first
+            self.release()
+            self.reason = None
+            return self.delay
+        if reason:
+            if self.conf.on("DARK_SLEEP"):
+                self.hold(reason)
+        else:
+            reason = self.inhibited()
+        if not reason:
+            if self.apps:
+                freeze(self.ses, self.apps)
+            if not self.conf.on("DARK_SLEEP"):
+                return 0
+            if not get(self.sysb, *UPOWER, "OnBattery"):
+                reason = "charger"
+        if reason != self.reason:
+            log("awake because of:", reason) if reason else log("going to sleep")
+            self.reason = reason
+        if reason:
+            return RECHECK if "transfer" in reason else 0
+        self.reason = None
+        if not call(self.ses, *SAVER, "GetActive")[0]:
+            return 0                            # the power key was pressed just now
+        call(self.sysb, *LOGIND, "Suspend", GLib.Variant("(b)", (False,)), 20000)
+        return 0
+
+    # messages from the root helper
+
+    def notice(self, line):
+        if line not in ("hot", "hot-charging", "cool"):
+            return
+        name = "org.freedesktop.Notifications"
+        obj = "/org/freedesktop/Notifications"
+        try:
+            if line == "cool":
+                if self.notice_id:
+                    call(self.ses, name, obj, name, "CloseNotification", GLib.Variant("(u)", (self.notice_id,)))
+                self.notice_id = 0
+                return
+            body = "It runs slower until it has cooled down."
+            if line == "hot-charging":
+                body += " It also charges more slowly."
+            self.notice_id = call(self.ses, name, obj, name, "Notify", GLib.Variant("(susssasa{sv}i)", (
+                "ppp-power", self.notice_id, "temperature-symbolic", "The phone is hot", body, [],
+                {"transient": GLib.Variant("b", True)}, -1)))[0]
+        except GLib.Error as e:
+            log("no notice:", e.message)
+
+    # start and end
+
+    def run(self):
+        loop = GLib.MainLoop()
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            GLib.unix_signal_add(GLib.PRIORITY_HIGH, sig, loop.quit)
+        self.continue_apps()                    # left by an earlier run
+        self.helper.send("lit")
+        if not self.helper.sock:
+            self.helper.retry()
+        self.ses.signal_subscribe(SAVER[0], SAVER[2], "ActiveChanged", SAVER[1], None, 0,
+                                  lambda _c, _s, _p, _i, _sig, args: self.set_dark(args.unpack()[0]))
+        Gio.bus_watch_name_on_connection(self.ses, SAVER[0], 0, self.shell_came, lambda *a: self.set_dark(False))
+        try:
+            loop.run()
+        finally:
+            self.set_dark(False)
+            thaw(self.ses)
+
+    def shell_came(self, *_args):
+        try:
+            self.set_dark(call(self.ses, *SAVER, "GetActive")[0])
+        except GLib.Error as e:
+            log("state of the screen unknown:", e.message)
+
+
+def main():
+    ses = Gio.bus_get_sync(Gio.BusType.SESSION)
+    if sys.argv[1:] == ["--thaw"]:              # ExecStopPost: also after a crash
+        for _ in range(5):
+            if thaw(ses):
+                return 0
+            time.sleep(1)
+        return 1
+    Dark(Config(), ses, Gio.bus_get_sync(Gio.BusType.SYSTEM)).run()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

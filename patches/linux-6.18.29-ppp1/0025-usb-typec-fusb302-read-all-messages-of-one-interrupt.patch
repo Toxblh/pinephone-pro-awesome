@@ -1,0 +1,258 @@
+From e27331150dd43b3bf1d821b5e0f395ea6da6c2b0 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sat, 26 Dec 2026 04:11:29 +0000
+Subject: [PATCH 25/38] usb: typec: fusb302: read all messages of one interrupt
+
+The handler reads one message for TX_SUCCESS and one for GCRCSENT. The
+interrupt bits do not count: if the partner is quick, its GoodCRC and one
+or two messages are in the FIFO when the handler comes to read the bits. A
+message then stays behind, the next interrupt gets it in place of its own,
+and TCPM runs into timeouts and hard resets.
+
+After a PD interrupt read messages until the FIFO is empty. Stop if there
+is activity on CC, because the FIFO may then hold the first bytes of a
+message that is still arriving; it brings its own interrupt. Check the SOP
+token, and flush the FIFO if a message does not start with it: so far one
+lost byte moved all later messages.
+
+Also save bus time. The four registers of the handler are neighbours, one
+block read is enough for them. STATUS0 now comes before the read that
+clears INTERRUPT, so read it again for VBUS and comparator changes, or a
+change between the two would be lost. A message takes two transfers instead
+of four. A message reaches TCPM 1 ms or more earlier at 100 kHz.
+---
+ drivers/usb/typec/tcpm/fusb302.c     | 147 ++++++++++++++++++---------
+ drivers/usb/typec/tcpm/fusb302_reg.h |   4 +
+ 2 files changed, 101 insertions(+), 50 deletions(-)
+
+diff --git a/drivers/usb/typec/tcpm/fusb302.c b/drivers/usb/typec/tcpm/fusb302.c
+index 3f51e46a3..8dcd72f77 100644
+--- a/drivers/usb/typec/tcpm/fusb302.c
++++ b/drivers/usb/typec/tcpm/fusb302.c
+@@ -1549,39 +1549,39 @@ static int fusb302_pd_reset(struct fusb302_chip *chip)
+ 				    FUSB_REG_RESET_PD_RESET);
+ }
+ 
+-static int fusb302_pd_read_message(struct fusb302_chip *chip,
+-				   struct pd_message *msg)
++/* An RX FIFO of 80 bytes holds this many messages without data at most */
++#define FUSB302_RX_FIFO_MESSAGES	11
++
++static int fusb302_pd_read_message(struct fusb302_chip *chip)
+ {
++	struct pd_message msg = { };
++	u8 buf[I2C_SMBUS_BLOCK_MAX];
+ 	int ret = 0;
+-	u8 token;
+-	u8 crc[4];
+ 	int len;
+ 
+-	/* first SOP token */
+-	ret = fusb302_i2c_read(chip, FUSB_REG_FIFOS, &token);
+-	if (ret < 0)
+-		return ret;
+-	ret = fusb302_i2c_block_read(chip, FUSB_REG_FIFOS, 2,
+-				     (u8 *)&msg->header);
++	/* SOP token and header */
++	ret = fusb302_i2c_block_read(chip, FUSB_REG_FIFOS,
++				     1 + sizeof(msg.header), buf);
+ 	if (ret < 0)
+ 		return ret;
+-	len = pd_header_cnt_le(msg->header) * 4;
+-	/* add 4 to length to include the CRC */
+-	if (len > PD_MAX_PAYLOAD * 4) {
+-		fusb302_log(chip, "PD message too long %d", len);
+-		return -EINVAL;
+-	}
+-	if (len > 0) {
+-		ret = fusb302_i2c_block_read(chip, FUSB_REG_FIFOS, len,
+-					     (u8 *)msg->payload);
+-		if (ret < 0)
+-			return ret;
++	if ((buf[0] & FUSB302_RX_TKN_MASK) != FUSB302_RX_TKN_SOP) {
++		/*
++		 * This is not the start of a message. Nothing in the FIFO can
++		 * be trusted any more, the partner has to repeat it.
++		 */
++		fusb302_log(chip, "bad RX token 0x%02x, flush", buf[0]);
++		return fusb302_pd_rx_flush(chip);
+ 	}
+-	/* another 4 bytes to read CRC out */
+-	ret = fusb302_i2c_block_read(chip, FUSB_REG_FIFOS, 4, crc);
++	memcpy(&msg.header, &buf[1], sizeof(msg.header));
++
++	/* payload and 4 bytes of CRC, 32 bytes at most */
++	len = pd_header_cnt_le(msg.header) * 4;
++	BUILD_BUG_ON(PD_MAX_PAYLOAD * 4 + 4 > sizeof(buf));
++	ret = fusb302_i2c_block_read(chip, FUSB_REG_FIFOS, len + 4, buf);
+ 	if (ret < 0)
+ 		return ret;
+-	fusb302_log(chip, "PD message header: %x", msg->header);
++	memcpy(msg.payload, buf, len);
++	fusb302_log(chip, "PD message header: %x", msg.header);
+ 	fusb302_log(chip, "PD message len: %d", len);
+ 
+ 	/*
+@@ -1594,12 +1594,46 @@ static int fusb302_pd_read_message(struct fusb302_chip *chip,
+ 	 * TX_SUCCESS and GCRCSENT events out of order on occasion, so we need
+ 	 * to check the message type to ensure correct reporting to TCPM.
+ 	 */
+-	if ((!len) && (pd_header_type_le(msg->header) == PD_CTRL_GOOD_CRC))
++	if ((!len) && (pd_header_type_le(msg.header) == PD_CTRL_GOOD_CRC))
+ 		tcpm_pd_transmit_complete(chip->tcpm_port, TCPC_TX_SUCCESS);
+ 	else
+-		tcpm_pd_receive(chip->tcpm_port, msg, TCPC_TX_SOP);
++		tcpm_pd_receive(chip->tcpm_port, &msg, TCPC_TX_SOP);
+ 
+-	return ret;
++	return 0;
++}
++
++/*
++ * Read all complete messages. The interrupt bits do not count: if a GoodCRC
++ * and the reply come close together, there is one interrupt for two messages.
++ * Call it only after an interrupt that announces a message.
++ */
++static int fusb302_pd_drain_rx_fifo(struct fusb302_chip *chip, u8 status1)
++{
++	u8 status[2];
++	int ret, i;
++
++	for (i = 0; i < FUSB302_RX_FIFO_MESSAGES; i++) {
++		if (status1 & FUSB_REG_STATUS1_RX_EMPTY)
++			return 0;
++
++		ret = fusb302_pd_read_message(chip);
++		if (ret < 0)
++			return ret;
++
++		ret = fusb302_i2c_block_read(chip, FUSB_REG_STATUS0,
++					     sizeof(status), status);
++		if (ret < 0)
++			return ret;
++		/*
++		 * With activity on CC the FIFO may hold the begin of a message
++		 * that is still arriving. It gets its own interrupt.
++		 */
++		if (status[0] & FUSB_REG_STATUS0_ACTIVITY)
++			return 0;
++		status1 = status[1];
++	}
++
++	return 0;
+ }
+ 
+ static irqreturn_t fusb302_irq_intn(int irq, void *dev_id)
+@@ -1629,12 +1663,13 @@ static void fusb302_irq_work(struct work_struct *work)
+ 	u8 interrupta;
+ 	u8 interruptb;
+ 	u8 status0;
++	u8 status1;
++	u8 regs[FUSB_REG_INTERRUPT - FUSB_REG_INTERRUPTA + 1];
+ 	bool vbus_present;
+ 	bool comp_result;
+ 	bool intr_togdone;
+ 	bool intr_bc_lvl;
+ 	bool intr_comp_chng;
+-	struct pd_message pd_msg;
+ 
+ 	mutex_lock(&chip->lock);
+ 	/* grab a snapshot of intr flags */
+@@ -1642,18 +1677,27 @@ static void fusb302_irq_work(struct work_struct *work)
+ 	intr_bc_lvl = chip->intr_bc_lvl;
+ 	intr_comp_chng = chip->intr_comp_chng;
+ 
+-	ret = fusb302_i2c_read(chip, FUSB_REG_INTERRUPT, &interrupt);
+-	if (ret < 0)
+-		goto done;
+-	ret = fusb302_i2c_read(chip, FUSB_REG_INTERRUPTA, &interrupta);
+-	if (ret < 0)
+-		goto done;
+-	ret = fusb302_i2c_read(chip, FUSB_REG_INTERRUPTB, &interruptb);
+-	if (ret < 0)
+-		goto done;
+-	ret = fusb302_i2c_read(chip, FUSB_REG_STATUS0, &status0);
++	/* INTERRUPTA, INTERRUPTB, STATUS0, STATUS1 and INTERRUPT in one go */
++	ret = fusb302_i2c_block_read(chip, FUSB_REG_INTERRUPTA, sizeof(regs), regs);
+ 	if (ret < 0)
+ 		goto done;
++	interrupta = regs[0];
++	interruptb = regs[FUSB_REG_INTERRUPTB - FUSB_REG_INTERRUPTA];
++	status0 = regs[FUSB_REG_STATUS0 - FUSB_REG_INTERRUPTA];
++	status1 = regs[FUSB_REG_STATUS1 - FUSB_REG_INTERRUPTA];
++	interrupt = regs[FUSB_REG_INTERRUPT - FUSB_REG_INTERRUPTA];
++
++	/*
++	 * STATUS0 was read before INTERRUPT was cleared. A change between the
++	 * two gives no new interrupt, so read the state once more.
++	 */
++	if (interrupt & FUSB_REG_INTERRUPT_VBUSOK ||
++	    (intr_comp_chng && interrupt & FUSB_REG_INTERRUPT_COMP_CHNG)) {
++		ret = fusb302_i2c_read(chip, FUSB_REG_STATUS0, &status0);
++		if (ret < 0)
++			goto done;
++	}
++
+ 	fusb302_log(chip, "IRQ: 0x%02x, a: 0x%02x, b: 0x%02x, status0: 0x%02x",
+ 		    interrupt, interrupta, interruptb, status0);
+ 
+@@ -1725,16 +1769,6 @@ static void fusb302_irq_work(struct work_struct *work)
+ 		tcpm_pd_transmit_complete(chip->tcpm_port, TCPC_TX_SUCCESS);
+ 	}
+ 
+-	if (interrupta & FUSB_REG_INTERRUPTA_TX_SUCCESS) {
+-		fusb302_log(chip, "IRQ: PD tx success");
+-		ret = fusb302_pd_read_message(chip, &pd_msg);
+-		if (ret < 0) {
+-			fusb302_log(chip,
+-				    "cannot read in PD message, ret=%d", ret);
+-			goto done;
+-		}
+-	}
+-
+ 	if (interrupta & FUSB_REG_INTERRUPTA_HARDRESET) {
+ 		fusb302_log(chip, "IRQ: PD received hardreset");
+ 		ret = fusb302_pd_reset(chip);
+@@ -1745,9 +1779,22 @@ static void fusb302_irq_work(struct work_struct *work)
+ 		tcpm_pd_hard_reset(chip->tcpm_port);
+ 	}
+ 
+-	if (interruptb & FUSB_REG_INTERRUPTB_GCRCSENT) {
++	if (interrupta & FUSB_REG_INTERRUPTA_TX_SUCCESS)
++		fusb302_log(chip, "IRQ: PD tx success");
++
++	if (interruptb & FUSB_REG_INTERRUPTB_GCRCSENT)
+ 		fusb302_log(chip, "IRQ: PD sent good CRC");
+-		ret = fusb302_pd_read_message(chip, &pd_msg);
++
++	/* The PD reset above has emptied the FIFO */
++	if (interrupta & (FUSB_REG_INTERRUPTA_HARDSENT |
++			  FUSB_REG_INTERRUPTA_HARDRESET))
++		goto done;
++
++	if (interrupta & (FUSB_REG_INTERRUPTA_TX_SUCCESS |
++			  FUSB_REG_INTERRUPTA_RETRYFAIL) ||
++	    interruptb & FUSB_REG_INTERRUPTB_GCRCSENT ||
++	    interrupt & FUSB_REG_INTERRUPT_COLLISION) {
++		ret = fusb302_pd_drain_rx_fifo(chip, status1);
+ 		if (ret < 0) {
+ 			fusb302_log(chip,
+ 				    "cannot read in PD message, ret=%d", ret);
+diff --git a/drivers/usb/typec/tcpm/fusb302_reg.h b/drivers/usb/typec/tcpm/fusb302_reg.h
+index f37d226c5..265d533ef 100644
+--- a/drivers/usb/typec/tcpm/fusb302_reg.h
++++ b/drivers/usb/typec/tcpm/fusb302_reg.h
+@@ -158,6 +158,10 @@
+ #define FUSB_REG_INTERRUPT_BC_LVL		BIT(0)
+ #define FUSB_REG_FIFOS				0x43
+ 
++/* The first byte of a message in the RX FIFO, the lower bits are undefined */
++#define FUSB302_RX_TKN_MASK			0xE0
++#define FUSB302_RX_TKN_SOP			0xE0
++
+ /* Tokens defined for the FUSB302 TX FIFO */
+ enum fusb302_txfifo_tokens {
+ 	FUSB302_TKN_TXON = 0xA1,
+-- 
+2.50.1
+

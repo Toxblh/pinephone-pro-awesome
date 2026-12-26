@@ -1,0 +1,141 @@
+From abea19a077e07d94d14e8ac64f3f336776358a2a Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sat, 26 Dec 2026 03:50:10 +0000
+Subject: [PATCH 6/9] lockscreen: Submit PIN when its length is known
+
+Similar to upstream commit ba40224f but the length comes from a setting instead
+of systemd-homed. The unlock button stays, so an entry of any other length still
+works, and after two failures we only submit when asked to: the PIN could have
+been changed. As upstream does, don't submit when the on screen keyboard is
+used.
+---
+ src/lockscreen.c | 60 ++++++++++++++++++++++++++++++++++++++++++++----
+ 1 file changed, 56 insertions(+), 4 deletions(-)
+
+diff --git a/src/lockscreen.c b/src/lockscreen.c
+index 40d0f85..1e9b236 100644
+--- a/src/lockscreen.c
++++ b/src/lockscreen.c
+@@ -34,6 +34,8 @@
+ #include <cui-call-display.h>
+ 
+ 
++/* Wrong PINs submitted on our own until we only do so when the user asks for it */
++#define LOCKSCREEN_MAX_AUTO_SUBMIT 2
+ #define LOCKSCREEN_IDLE_SECONDS 5
+ #define LOCKSCREEN_SMALL_DATE_AND_TIME_CLASS "p-small"
+ 
+@@ -104,6 +106,10 @@ typedef struct {
+   gint64             last_input;
+   PhoshAuth         *auth;
+   GSettings         *lockscreen_settings;
++  GSettings         *super_settings;
++  guint16            last_length;
++  gboolean           auto_submitted;
++  guint              n_auto_failed;
+ 
+   /* extra page */
+   GtkWidget         *extra_page;
+@@ -309,6 +315,8 @@ on_auth_authenticate_ready (GObject *source_object, GAsyncResult *result, gpoint
+   if (authenticated) {
+     g_signal_emit (self, signals[LOCKSCREEN_UNLOCK], 0);
+   } else {
++    if (priv->auto_submitted)
++      priv->n_auto_failed++;
+     /* give visual feedback on error */
+     phosh_lockscreen_set_unlock_status (self, _("Enter Passcode"));
+     phosh_lockscreen_shake_pin_entry (self);
+@@ -371,11 +379,48 @@ long_press_del_cb (PhoshLockscreen *self,
+ }
+ 
+ 
++static void
++submit (PhoshLockscreen *self)
++{
++  PhoshLockscreenPrivate *priv = phosh_lockscreen_get_instance_private (self);
++  PhoshLockscreenClass *klass = PHOSH_LOCKSCREEN_GET_CLASS (self);
++
++  priv->auto_submitted = FALSE;
++
++  g_return_if_fail (klass->unlock_submit);
++  klass->unlock_submit (self);
++}
++
++
++/* Whether to submit the PIN without waiting for the button. The configured length can be wrong,
++ * e.g. when the PIN got changed, and other PAM modules might want something else than a PIN. So
++ * this only ever saves a tap: the button stays usable and after some failures we leave it alone. */
++static gboolean
++should_auto_submit (PhoshLockscreen *self, guint16 length)
++{
++  PhoshLockscreenPrivate *priv = phosh_lockscreen_get_instance_private (self);
++  PhoshOskManager *osk_manager = phosh_shell_get_osk_manager (phosh_shell_get_default ());
++
++  if (!priv->super_settings || length == 0)
++    return FALSE;
++
++  if (length != g_settings_get_uint (priv->super_settings, "pin-length"))
++    return FALSE;
++
++  if (priv->auth || priv->n_auto_failed >= LOCKSCREEN_MAX_AUTO_SUBMIT)
++    return FALSE;
++
++  /* The user picked the on screen keyboard to enter something that isn't just a PIN */
++  return !phosh_osk_manager_get_visible (osk_manager);
++}
++
++
+ static void
+ input_changed_cb (PhoshLockscreen *self)
+ {
+   PhoshLockscreenPrivate *priv;
+   guint16 length;
++  gboolean added;
+ 
+   g_assert (PHOSH_IS_LOCKSCREEN (self));
+   priv = phosh_lockscreen_get_instance_private (self);
+@@ -384,16 +429,20 @@ input_changed_cb (PhoshLockscreen *self)
+   length = gtk_entry_get_text_length (GTK_ENTRY (priv->entry_pin));
+ 
+   gtk_widget_set_sensitive (priv->btn_submit, length != 0);
++
++  added = length > priv->last_length;
++  priv->last_length = length;
++  if (added && should_auto_submit (self, length)) {
++    submit (self);
++    priv->auto_submitted = TRUE;
++  }
+ }
+ 
+ 
+ static void
+ submit_cb (PhoshLockscreen *self)
+ {
+-  PhoshLockscreenClass *klass = PHOSH_LOCKSCREEN_GET_CLASS (self);
+-
+-  g_return_if_fail (klass->unlock_submit);
+-  klass->unlock_submit (self);
++  submit (self);
+ }
+ 
+ 
+@@ -860,6 +909,8 @@ phosh_lockscreen_constructed (GObject *object)
+                    self, "require-unlock",
+                    G_SETTINGS_BIND_GET);
+ 
++  priv->super_settings = phosh_util_get_super_settings ();
++
+   g_object_bind_property (self, "require-unlock",
+                           priv->box_unlock, "visible",
+                           G_BINDING_SYNC_CREATE);
+@@ -906,6 +957,7 @@ phosh_lockscreen_dispose (GObject *object)
+   g_clear_object (&priv->calls_manager);
+   g_clear_pointer (&priv->active, g_free);
+   g_clear_object (&priv->lockscreen_settings);
++  g_clear_object (&priv->super_settings);
+ 
+   g_clear_pointer (&priv->background, phosh_cp_widget_destroy);
+ 
+-- 
+2.50.1
+

@@ -1,0 +1,174 @@
+From 6c045fc6d020b80861e91fba7573842d4ec0d847 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sat, 26 Dec 2026 04:11:28 +0000
+Subject: [PATCH 24/38] usb: typec: fusb302: do not read registers only for the
+ log
+
+Each interrupt reads seven registers to print the state of the chip, and
+the comparator interrupt reads one more. At 100 kHz one read takes 0.4 ms,
+so the log costs 3 ms or more in every interrupt, before the handler looks
+at the received message. A PD message has to be answered within 15 ms
+(tReceiverResponse), and one exchange needs two or three interrupts.
+
+Print the registers that the handler has read anyway. The rest is in the
+debugfs file "regs".
+
+That file has a fault of its own: it reads the interrupt registers, and a
+read clears them, so looking at the file can lose a plug event or a PD
+message. Leave them out.
+---
+ drivers/usb/typec/tcpm/fusb302.c | 100 ++-----------------------------
+ 1 file changed, 6 insertions(+), 94 deletions(-)
+
+diff --git a/drivers/usb/typec/tcpm/fusb302.c b/drivers/usb/typec/tcpm/fusb302.c
+index 3d9605a47..3f51e46a3 100644
+--- a/drivers/usb/typec/tcpm/fusb302.c
++++ b/drivers/usb/typec/tcpm/fusb302.c
+@@ -243,11 +243,9 @@ struct fusb_reg {
+ 	FUSB_REG(FUSB_REG_MASKB)
+ 	FUSB_REG(FUSB_REG_STATUS0A)
+ 	FUSB_REG(FUSB_REG_STATUS1A)
+-	FUSB_REG(FUSB_REG_INTERRUPTA)
+-	FUSB_REG(FUSB_REG_INTERRUPTB)
++	/* A read clears the interrupt registers: they belong to the handler */
+ 	FUSB_REG(FUSB_REG_STATUS0)
+ 	FUSB_REG(FUSB_REG_STATUS1)
+-	FUSB_REG(FUSB_REG_INTERRUPT)
+ };
+ 
+ static int fusb302_i2c_read(struct fusb302_chip *chip,
+@@ -1390,8 +1388,7 @@ static int fusb302_get_src_cc_status(struct fusb302_chip *chip,
+ 	if (ret < 0)
+ 		return ret;
+ 
+-	fusb302_i2c_read(chip, FUSB_REG_SWITCHES0, &status0);
+-	fusb302_log(chip, "get_src_cc_status switches: 0x%0x", status0);
++	fusb302_log(chip, "get_src_cc_status switches: 0x%0x", switches0_data);
+ 
+ 	/* Step 2: Set compararator volt to differentiate between Open and Rd */
+ 	ret = fusb302_i2c_write(chip, FUSB_REG_MEASURE, rd_mda);
+@@ -1623,84 +1620,6 @@ static irqreturn_t fusb302_irq_intn(int irq, void *dev_id)
+ 	return IRQ_HANDLED;
+ }
+ 
+-static void fusb302_print_state(struct fusb302_chip *chip)
+-{
+-	u8 ctl0, ctl2, measure, status0, status1a, sw0, mask;
+-	int ret;
+-
+-	ret = fusb302_i2c_read(chip, FUSB_REG_CONTROL0, &ctl0);
+-	if (ret < 0)
+-		return;
+-	ret = fusb302_i2c_read(chip, FUSB_REG_CONTROL2, &ctl2);
+-	if (ret < 0)
+-		return;
+-	ret = fusb302_i2c_read(chip, FUSB_REG_MEASURE, &measure);
+-	if (ret < 0)
+-		return;
+-	ret = fusb302_i2c_read(chip, FUSB_REG_STATUS0, &status0);
+-	if (ret < 0)
+-		return;
+-	ret = fusb302_i2c_read(chip, FUSB_REG_STATUS1A, &status1a);
+-	if (ret < 0)
+-		return;
+-	ret = fusb302_i2c_read(chip, FUSB_REG_SWITCHES0, &sw0);
+-	if (ret < 0)
+-		return;
+-	ret = fusb302_i2c_read(chip, FUSB_REG_MASK, &mask);
+-	if (ret < 0)
+-		return;
+-
+-	//FUSB_REG(FUSB_REG_POWER) // power control
+-
+-	const char* host_cur = "?";
+-	switch ((ctl0 >> 2) & 3) {
+-	case 0: host_cur = "none"; break;
+-	case 1: host_cur = "80uA"; break;
+-	case 2: host_cur = "160uA"; break;
+-	case 3: host_cur = "330uA"; break;
+-	}
+-
+-	const char* bc_lvl = "?";
+-	switch (status0 & 3) {
+-	case 0: bc_lvl = "0-200mV"; break;
+-	case 1: bc_lvl = "200-660mV"; break;
+-	case 2: bc_lvl = "660-1230mV"; break;
+-	case 3: bc_lvl = ">1230mV"; break;
+-	}
+-
+-	// status0
+-	unsigned vbusok = !!(status0 & BIT(7));
+-	unsigned activity = !!(status0 & BIT(6));
+-	unsigned comp = !!(status0 & BIT(5));
+-	unsigned wake = !!(status0 & BIT(2));
+-
+-	// measure
+-	unsigned mdac = ((measure & 0x3f) + 1) * 42 * (measure & BIT(6) ? 10 : 1);
+-
+-	// status1a
+-	unsigned togss = (status1a >> 3) & 7;
+-	const char* togss_s = "?";
+-	switch (togss) {
+-	case 0: togss_s = "running"; break;
+-	case 1: togss_s = "src1"; break;
+-	case 2: togss_s = "src2"; break;
+-	case 5: togss_s = "snk1"; break;
+-	case 6: togss_s = "snk2"; break;
+-	case 7: togss_s = "audio"; break;
+-	}
+-
+-	// ctl2 print as is
+-
+-#define SW(n) (!!(sw0 & BIT(n)))
+-
+-	fusb302_log(chip, "state: cc(puen=%u%u vconn=%u%u meas=%u%u pdwn=%u%u) "
+-		    "host_cur=%s mdac=%umV comp=%u bc_lvl=%s vbusok=%u act=%u "
+-		    "wake=%u togss=%s ctl2=0x%02x mask=0x%02x",
+-		    SW(6), SW(7), SW(4), SW(5), SW(2), SW(3), SW(0), SW(1),
+-		    host_cur, mdac, comp, bc_lvl, vbusok, activity,
+-		    wake, togss_s, ctl2, mask);
+-}
+-
+ static void fusb302_irq_work(struct work_struct *work)
+ {
+ 	struct fusb302_chip *chip = container_of(work, struct fusb302_chip,
+@@ -1710,7 +1629,6 @@ static void fusb302_irq_work(struct work_struct *work)
+ 	u8 interrupta;
+ 	u8 interruptb;
+ 	u8 status0;
+-	u8 mda;
+ 	bool vbus_present;
+ 	bool comp_result;
+ 	bool intr_togdone;
+@@ -1736,10 +1654,8 @@ static void fusb302_irq_work(struct work_struct *work)
+ 	ret = fusb302_i2c_read(chip, FUSB_REG_STATUS0, &status0);
+ 	if (ret < 0)
+ 		goto done;
+-	fusb302_log(chip, "IRQ: 0x%02x, a: 0x%02x, b: 0x%02x",
+-		    interrupt, interrupta, interruptb);
+-
+-	fusb302_print_state(chip);
++	fusb302_log(chip, "IRQ: 0x%02x, a: 0x%02x, b: 0x%02x, status0: 0x%02x",
++		    interrupt, interrupta, interruptb, status0);
+ 
+ 	vbus_present = !!(status0 & FUSB_REG_STATUS0_VBUSOK);
+ 	if (interrupt & FUSB_REG_INTERRUPT_VBUSOK)
+@@ -1778,13 +1694,9 @@ static void fusb302_irq_work(struct work_struct *work)
+ 	}
+ 
+ 	if (interrupt & FUSB_REG_INTERRUPT_COMP_CHNG) {
+-		ret = fusb302_i2c_read(chip, FUSB_REG_MEASURE, &mda);
+-		if (ret < 0)
+-			goto done;
+-
+ 		comp_result = !!(status0 & FUSB_REG_STATUS0_COMP);
+-		fusb302_log(chip, "IRQ: COMP_CHNG, cc* %s mdac (%u mV)",
+-			    comp_result ? ">" : "<", ((mda & 0x3f) + 1) * 42 * (mda & BIT(6) ? 10 : 1));
++		fusb302_log(chip, "IRQ: COMP_CHNG, comp=%s",
++			    comp_result ? "true" : "false");
+ 		if (comp_result && intr_comp_chng) {
+ 			/* cc level > Rd_threshold, detach */
+ 			chip->cc1 = TYPEC_CC_OPEN;
+-- 
+2.50.1
+

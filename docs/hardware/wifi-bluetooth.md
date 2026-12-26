@@ -138,13 +138,13 @@ Porting all of `bcmdhd` is not worth it. The useful part is the list of settings
 ## Improvements
 
 ### 1. Power save tail 200 ms
-- **Now, without a new kernel.** The old wireless interface is compiled in and `iwconfig` is installed [M]. It stores the timeout in `wdev->ps_timeout`, and later calls by NetworkManager keep it (`cfg80211_wext_siwpower()`, `nl80211_set_power_save()`). [C]
-  `iwconfig wlan0 power timeout 200m`
+- **Now, without a new kernel.** The old wireless interface is compiled in [M]. It stores the timeout in `wdev->ps_timeout`, and later calls by NetworkManager keep it (`cfg80211_wext_siwpower()`, `nl80211_set_power_save()`). [C]
+  The command is `power/libexec/wifi-tail wlan0 200` from this repository. `iwconfig wlan0 power timeout 200m` does not work: iwconfig 29 looks for the number in the wrong argument (`args[0]` in `set_power_info()`) and refuses every timeout with "invalid argument". [M]
   Permanent, `/etc/udev/rules.d/80-wifi-ps.rules`:
-  `ACTION=="add", SUBSYSTEM=="net", KERNEL=="wlan0", RUN+="/sbin/iwconfig wlan0 power timeout 200m"`
+  `ACTION=="add", SUBSYSTEM=="net", KERNEL=="wlan0", RUN+="/usr/libexec/ppp-power/wifi-tail wlan0 200"`
 - **Later:** take commit d87b05dc6c03 (4 lines) into the ALT kernel.
 - Gain: about half of the 0.1-0.25 W that Wi-Fi costs with the screen off, so perhaps 0.05-0.14 W of 2.3 W; more together with improvement 2. [I] Power was measured only on another machine, not here.
-- Risk: low. First packet after a pause up to 0.1 s later, as after 2 s today. Undo: `iwconfig wlan0 power timeout 2`.
+- Risk: low. First packet after a pause up to 0.1 s later, as after 2 s today. Undo: `wifi-tail wlan0 2000`.
 - Test: ping from another machine at 1 s intervals. Before: 3-14 ms. After: many answers of 20-110 ms, which proves that the radio sleeps. Then compare battery current, screen off, 10 min each.
 - Needs: nothing.
 

@@ -1,0 +1,88 @@
+From 14fe7bcab60ba9ed3910db1fd9725169019e69e5 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sat, 26 Dec 2026 03:38:49 +0000
+Subject: [PATCH 22/38] drm/rockchip: cdn-dp: do not use a block that is not
+ running
+
+cdn_dp_enable() returns 0 with the clocks off if the cable is pulled
+between its two looks at the extcon: ret still holds the result of the
+firmware start. The caller then reports a connected sink. The same holds
+for cdn_dp_enable_phy() when the HPD bit is low.
+
+cdn_dp_bridge_edid_read() has a similar problem. atomic_disable stops the
+firmware and gates the clocks while the sink stays connected, and a probe
+of the connector in this state talks to a stopped uCPU: every mailbox
+access waits for its timeout of 5 s with the lock held.
+
+Return an error in the first two cases and start the block for the EDID
+read, as the hotplug work does. Refuse to start it before the firmware is
+loaded, which a forced connector could ask for.
+---
+ drivers/gpu/drm/rockchip/cdn-dp-core.c | 20 +++++++++++++++++---
+ 1 file changed, 17 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/gpu/drm/rockchip/cdn-dp-core.c b/drivers/gpu/drm/rockchip/cdn-dp-core.c
+index a6f507129..cfba312e0 100644
+--- a/drivers/gpu/drm/rockchip/cdn-dp-core.c
++++ b/drivers/gpu/drm/rockchip/cdn-dp-core.c
+@@ -27,6 +27,8 @@
+ #include "cdn-dp-core.h"
+ #include "cdn-dp-reg.h"
+ 
++static int cdn_dp_enable(struct cdn_dp_device *dp);
++
+ static inline struct cdn_dp_device *bridge_to_dp(struct drm_bridge *bridge)
+ {
+ 	return container_of(bridge, struct cdn_dp_device, bridge);
+@@ -250,10 +252,16 @@ static const struct drm_edid *
+ cdn_dp_bridge_edid_read(struct drm_bridge *bridge, struct drm_connector *connector)
+ {
+ 	struct cdn_dp_device *dp = bridge_to_dp(bridge);
+-	const struct drm_edid *drm_edid;
++	const struct drm_edid *drm_edid = NULL;
+ 
+ 	mutex_lock(&dp->lock);
+-	drm_edid = drm_edid_read_custom(connector, cdn_dp_get_edid_block, dp);
++	/*
++	 * atomic_disable stops the uCPU and the clocks but the sink stays
++	 * connected. Start the block again, or each mailbox access runs into
++	 * its timeout of several seconds.
++	 */
++	if (!dp->suspended && !cdn_dp_enable(dp))
++		drm_edid = drm_edid_read_custom(connector, cdn_dp_get_edid_block, dp);
+ 	mutex_unlock(&dp->lock);
+ 
+ 	return drm_edid;
+@@ -380,8 +388,10 @@ static int cdn_dp_enable_phy(struct cdn_dp_device *dp, struct cdn_dp_port *port)
+ 
+ 	ret = cdn_dp_get_hpd_status(dp);
+ 	if (ret <= 0) {
+-		if (!ret)
++		if (!ret) {
+ 			DRM_DEV_ERROR(dp->dev, "hpd does not exist\n");
++			ret = -ENODEV;
++		}
+ 		goto err_power_on;
+ 	}
+ 
+@@ -476,6 +486,9 @@ static int cdn_dp_enable(struct cdn_dp_device *dp)
+ 	if (dp->active)
+ 		return 0;
+ 
++	if (!dp->fw_loaded)
++		return -ENODEV;
++
+ 	ret = cdn_dp_clk_enable(dp);
+ 	if (ret)
+ 		return ret;
+@@ -487,6 +500,7 @@ static int cdn_dp_enable(struct cdn_dp_device *dp)
+ 	}
+ 
+ 	/* only enable the port that connected with downstream device */
++	ret = -ENODEV;
+ 	for (i = port->id; i < dp->ports; i++) {
+ 		port = dp->port[i];
+ 		lanes = cdn_dp_get_port_lanes(port);
+-- 
+2.50.1
+

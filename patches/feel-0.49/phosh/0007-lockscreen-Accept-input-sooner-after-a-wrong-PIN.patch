@@ -1,0 +1,26 @@
+From ba2ee5b87458bf6900b2a8b4496f4b54d7613c28 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sat, 26 Dec 2026 03:50:10 +0000
+Subject: [PATCH 7/9] lockscreen: Accept input sooner after a wrong PIN
+
+Wait for 150 ms after the entry was shaken, was 400 ms.
+---
+ src/lockscreen.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/src/lockscreen.c b/src/lockscreen.c
+index 1e9b236..351cf27 100644
+--- a/src/lockscreen.c
++++ b/src/lockscreen.c
+@@ -271,7 +271,7 @@ shake_entry (GtkWidget     *widget,
+       guint id;
+ 
+       gtk_entry_set_alignment (GTK_ENTRY (priv->entry_pin), 0.5);
+-      id = g_timeout_add (400, (GSourceFunc) finish_shake_entry, self);
++      id = g_timeout_add (150, (GSourceFunc) finish_shake_entry, self);
+       g_source_set_name_by_id (id, "[PhoshLockscreen] shake PIN entry");
+       return FALSE;
+     }
+-- 
+2.50.1
+

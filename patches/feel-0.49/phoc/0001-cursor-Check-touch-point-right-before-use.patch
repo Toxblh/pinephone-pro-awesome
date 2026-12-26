@@ -1,0 +1,39 @@
+From 7185c6a661989c2f44ae3bda7a33e477ae5f93a8 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sat, 26 Dec 2026 03:37:33 +0000
+Subject: [PATCH 1/5] cursor: Check touch point right before use
+
+Ending a gesture can cancel the touch and free the touch point, so look it up
+afterwards. Otherwise a fling on the top panel uses freed memory.
+
+Backport of upstream commit a9e2c3d (phoc issue 408).
+---
+ src/cursor.c | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/src/cursor.c b/src/cursor.c
+index ff48f4d..3887067 100644
+--- a/src/cursor.c
++++ b/src/cursor.c
+@@ -1581,7 +1581,7 @@ void
+ phoc_cursor_handle_touch_up (PhocCursor                *self,
+                              struct wlr_touch_up_event *event)
+ {
+-  struct wlr_touch_point *point = wlr_seat_touch_get_point (self->seat->seat, event->touch_id);
++  struct wlr_touch_point *point;
+   PhocTouchPoint *touch_point;
+   PhocCursorPrivate *priv;
+ 
+@@ -1602,7 +1602,8 @@ phoc_cursor_handle_touch_up (PhocCursor                *self,
+     self->seat->touch_id = -1;
+ 
+   /* If the gesture got canceled don't notify any clients */
+-  if (!point)
++  point = wlr_seat_touch_get_point (self->seat->seat, event->touch_id);
++  if (point == NULL)
+     return;
+ 
+   if (priv->mode != PHOC_CURSOR_PASSTHROUGH) {
+-- 
+2.50.1
+

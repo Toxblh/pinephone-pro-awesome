@@ -1,0 +1,45 @@
+From f84543d08c4019fbf81e97c931591387900a6c1b Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sat, 26 Dec 2026 03:49:55 +0000
+Subject: [PATCH 2/2] power: Keep the panel off on quiet wakeups
+
+When the system only woke up to fetch messages /run/ppp-doze/quiet exists.
+---
+ plugins/power/gsd-power-manager.c | 14 ++++++++++++--
+ 1 file changed, 12 insertions(+), 2 deletions(-)
+
+diff --git a/plugins/power/gsd-power-manager.c b/plugins/power/gsd-power-manager.c
+index 7eec624..b68aa01 100644
+--- a/plugins/power/gsd-power-manager.c
++++ b/plugins/power/gsd-power-manager.c
+@@ -84,6 +84,9 @@
+ /* And the time before we stop the warning sound */
+ #define GSD_STOP_SOUND_DELAY GSD_ACTION_DELAY - 2
+ 
++/* Exists when the system only woke up for some background work */
++#define QUIET_WAKEUP_FILE               "/run/ppp-doze/quiet"
++
+ /* The bandwidth of the low-pass filter used to smooth ambient light readings,
+  * measured in Hz.  Smaller numbers result in smoother backlight changes.
+  * Larger numbers are more responsive to abrupt changes in ambient light. */
+@@ -2802,8 +2805,15 @@ handle_suspend_actions (GsdPowerManager *manager)
+ static void
+ handle_resume_actions (GsdPowerManager *manager)
+ {
+-        /* ensure we turn the panel back on after resume */
+-        backlight_enable (manager);
++        if (g_file_test (QUIET_WAKEUP_FILE, G_FILE_TEST_EXISTS)) {
++                /* Leave the panel off but undo the rest of backlight_disable() as
++                 * we don't get told when the shell turns the panel on later */
++                g_debug ("Quiet wakeup, not turning on the panel");
++                iio_proxy_claim_light (manager, TRUE);
++        } else {
++                /* ensure we turn the panel back on after resume */
++                backlight_enable (manager);
++        }
+ 
+         /* set up the delay again */
+         inhibit_suspend (manager);
+-- 
+2.50.1
+

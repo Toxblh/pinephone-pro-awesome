@@ -1,0 +1,31 @@
+From 854db7ab7b69dd39cec52423a9494a1ecd9e4497 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sat, 26 Dec 2026 04:03:49 +0000
+Subject: [PATCH 19/38] kbuild: Let CONFIG_LOCALVERSION take effect again
+
+The distribution writes only KERNELVERSION into kernel.release, because its
+package sets the whole suffix through EXTRAVERSION. A kernel that is built
+by hand with a CONFIG_LOCALVERSION then still calls itself 6.18.29, and all
+such kernels share one directory for their modules.
+
+Restore the upstream rule, which uses scripts/setlocalversion.
+---
+ Makefile | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/Makefile b/Makefile
+index 0bebf4518..ca41f54be 100644
+--- a/Makefile
++++ b/Makefile
+@@ -1255,7 +1255,7 @@ endif
+ 
+ # Store (new) KERNELRELEASE string in include/config/kernel.release
+ include/config/kernel.release: FORCE
+-	$(shell echo "$(KERNELVERSION)" > include/config/kernel.release)
++	$(call filechk,kernel.release)
+ 
+ # Additional helpers built in scripts/
+ # Carefully list dependencies so we do not try to build scripts twice
+-- 
+2.50.1
+

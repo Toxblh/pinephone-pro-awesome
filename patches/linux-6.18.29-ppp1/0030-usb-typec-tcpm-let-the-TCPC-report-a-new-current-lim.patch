@@ -1,0 +1,106 @@
+From 32a4b4206c10eb61bdaa979588ff5e7347a743a1 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sat, 26 Dec 2026 04:11:35 +0000
+Subject: [PATCH 30/38] usb: typec: tcpm: let the TCPC report a new current
+ limit
+
+For a charger with default Rp TCPM asks the TCPC driver for the current
+limit, once, when the port is attached. The driver may get it from BC1.2
+detection, which needs up to a second. So far it can only block the state
+machine for this time, and PD messages are not received meanwhile.
+
+Add tcpm_current_limit_change(). It asks for the limit once more, if the
+port charges without a PD contract. While a PD negotiation or a contract
+sets the limit, the event is ignored.
+---
+ drivers/usb/typec/tcpm/tcpm.c | 40 +++++++++++++++++++++++++++++++++++
+ include/linux/usb/tcpm.h      |  1 +
+ 2 files changed, 41 insertions(+)
+
+diff --git a/drivers/usb/typec/tcpm/tcpm.c b/drivers/usb/typec/tcpm/tcpm.c
+index 9ce4a2cf7..fa79896cb 100644
+--- a/drivers/usb/typec/tcpm/tcpm.c
++++ b/drivers/usb/typec/tcpm/tcpm.c
+@@ -260,6 +260,7 @@ enum frs_typec_current {
+ #define TCPM_SOURCING_VBUS	BIT(4)
+ #define TCPM_PORT_CLEAN		BIT(5)
+ #define TCPM_PORT_ERROR		BIT(6)
++#define TCPM_CURRENT_LIMIT_EVENT	BIT(7)
+ 
+ #define LOG_BUFFER_ENTRIES	1024
+ #define LOG_BUFFER_ENTRY_SIZE	128
+@@ -6162,6 +6163,27 @@ static void _tcpm_cc_change(struct tcpm_port *port, enum typec_cc_status cc1,
+ 	}
+ }
+ 
++/*
++ * The TCPC knows more about a charger with default Rp now. This matters only
++ * as long as the limit does not come from a PD contract.
++ */
++static void _tcpm_current_limit_change(struct tcpm_port *port)
++{
++	u32 limit;
++
++	if (!port->attached || port->pwr_role != TYPEC_SINK ||
++	    !port->vbus_charge || port->pd_capable || port->explicit_contract)
++		return;
++
++	limit = tcpm_get_current_limit(port);
++	/* The same limit as in SNK_DISCOVERY, SNK_READY removes it */
++	if (port->slow_charger_loop && port->state != SNK_READY)
++		limit = min_t(u32, limit, PD_P_SNK_STDBY_MW / 5);
++
++	if (limit != port->current_limit)
++		tcpm_set_current_limit(port, limit, 5000);
++}
++
+ static void _tcpm_pd_vbus_on(struct tcpm_port *port)
+ {
+ 	tcpm_log_force(port, "VBUS event received: on");
+@@ -6474,6 +6496,8 @@ static void tcpm_pd_event_handler(struct kthread_work *work)
+ 			if (port->tcpc->get_cc(port->tcpc, &cc1, &cc2) == 0)
+ 				_tcpm_cc_change(port, cc1, cc2);
+ 		}
++		if (events & TCPM_CURRENT_LIMIT_EVENT)
++			_tcpm_current_limit_change(port);
+ 		if (events & TCPM_FRS_EVENT) {
+ 			if (port->state == SNK_READY) {
+ 				int ret;
+@@ -6527,6 +6551,22 @@ void tcpm_cc_change(struct tcpm_port *port)
+ }
+ EXPORT_SYMBOL_GPL(tcpm_cc_change);
+ 
++/**
++ * tcpm_current_limit_change - get_current_limit() has a new result
++ * @port: TCPM port
++ *
++ * For a TCPC driver that learns the type of the charger, for example from
++ * BC1.2 detection, some time after the port was attached.
++ */
++void tcpm_current_limit_change(struct tcpm_port *port)
++{
++	spin_lock(&port->pd_event_lock);
++	port->pd_events |= TCPM_CURRENT_LIMIT_EVENT;
++	spin_unlock(&port->pd_event_lock);
++	kthread_queue_work(port->wq, &port->event_work);
++}
++EXPORT_SYMBOL_GPL(tcpm_current_limit_change);
++
+ void tcpm_vbus_change(struct tcpm_port *port)
+ {
+ 	spin_lock(&port->pd_event_lock);
+diff --git a/include/linux/usb/tcpm.h b/include/linux/usb/tcpm.h
+index b22e659f8..18c58bcf0 100644
+--- a/include/linux/usb/tcpm.h
++++ b/include/linux/usb/tcpm.h
+@@ -179,6 +179,7 @@ void tcpm_unregister_port(struct tcpm_port *port);
+ 
+ void tcpm_vbus_change(struct tcpm_port *port);
+ void tcpm_cc_change(struct tcpm_port *port);
++void tcpm_current_limit_change(struct tcpm_port *port);
+ void tcpm_sink_frs(struct tcpm_port *port);
+ void tcpm_sourcing_vbus(struct tcpm_port *port);
+ void tcpm_pd_receive(struct tcpm_port *port,
+-- 
+2.50.1
+

@@ -1,0 +1,360 @@
+From 36c2ec1b7f24ffd22955e9667bc8ee8e16c7a340 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sat, 26 Dec 2026 03:50:10 +0000
+Subject: [PATCH 1/9] Do less work per frame and when the screen rotates
+
+The changes that phosh-super already has, see its README.
+---
+ src/app-grid-button.c     |  74 +++++++++++++++++++++++++++
+ src/app-grid.c            |   6 +++
+ src/arrow.c               |   3 ++
+ src/background-image.c    | 104 ++++++++++++++++++++++++++++++++++++++
+ src/background-image.h    |   3 ++
+ src/background.c          |   4 +-
+ src/stylesheet/common.css |   3 +-
+ src/ui/top-panel.ui       |   2 +-
+ 8 files changed, 194 insertions(+), 5 deletions(-)
+
+diff --git a/src/app-grid-button.c b/src/app-grid-button.c
+index 6811c87..bb85db3 100644
+--- a/src/app-grid-button.c
++++ b/src/app-grid-button.c
+@@ -182,10 +182,32 @@ context_menu (GtkWidget *widget,
+   g_menu_remove_all (priv->folders);
+   if (!priv->is_favorite && priv->folder_info == NULL)
+     populate_folders_menu (self);
++  gtk_popover_set_relative_to (GTK_POPOVER (priv->popover), GTK_WIDGET (self));
+   gtk_popover_popup (GTK_POPOVER (priv->popover));
+ }
+ 
+ 
++static gboolean
++detach_popover (gpointer data)
++{
++  GtkWidget *popover = GTK_WIDGET (data);
++
++  /* GTK repositions every attached popover on each scroll step, visible or not */
++  if (!gtk_widget_get_visible (popover))
++    gtk_popover_set_relative_to (GTK_POPOVER (popover), NULL);
++
++  return G_SOURCE_REMOVE;
++}
++
++
++static void
++on_popover_hidden (GtkWidget *popover)
++{
++  /* Not from within the signal: GTK is still taking the popover down */
++  g_idle_add_full (G_PRIORITY_DEFAULT_IDLE, detach_popover, g_object_ref (popover), g_object_unref);
++}
++
++
+ static void
+ on_right_pressed (GtkWidget *self, int n_press, double x, double y, GtkGesture *gesture)
+ {
+@@ -503,6 +525,53 @@ static GActionEntry entries[] =
+ };
+ 
+ 
++/* GtkImage decodes its icon on the first draw, that is in the middle of the first scroll.
++ * Draw it once off screen when there is nothing else to do: the result stays in the widget. */
++static GQueue icon_queue = G_QUEUE_INIT;
++static guint  icon_idle_id;
++
++
++static gboolean
++on_icon_idle (gpointer unused)
++{
++  GtkWidget *icon = g_queue_pop_head (&icon_queue);
++
++  if (icon) {
++    if (gtk_widget_get_mapped (icon)) {
++      int scale = gtk_widget_get_scale_factor (icon);
++      cairo_surface_t *surface;
++      cairo_t *cr;
++
++      surface = gdk_window_create_similar_image_surface (gtk_widget_get_window (icon),
++                                                         CAIRO_FORMAT_ARGB32,
++                                                         MAX (1, gtk_widget_get_allocated_width (icon)) * scale,
++                                                         MAX (1, gtk_widget_get_allocated_height (icon)) * scale,
++                                                         scale);
++      cr = cairo_create (surface);
++      gtk_widget_draw (icon, cr);
++      cairo_destroy (cr);
++      cairo_surface_destroy (surface);
++    }
++    g_object_unref (icon);
++  }
++
++  if (!g_queue_is_empty (&icon_queue))
++    return G_SOURCE_CONTINUE;
++
++  icon_idle_id = 0;
++  return G_SOURCE_REMOVE;
++}
++
++
++static void
++on_icon_map (GtkWidget *icon)
++{
++  g_queue_push_tail (&icon_queue, g_object_ref (icon));
++  if (!icon_idle_id)
++    icon_idle_id = g_idle_add_full (G_PRIORITY_LOW, on_icon_idle, NULL, NULL);
++}
++
++
+ static void
+ phosh_app_grid_button_init (PhoshAppGridButton *self)
+ {
+@@ -549,9 +618,14 @@ phosh_app_grid_button_init (PhoshAppGridButton *self)
+ 
+   gtk_widget_init_template (GTK_WIDGET (self));
+ 
++  g_signal_connect_after (priv->icon, "map", G_CALLBACK (on_icon_map), NULL);
++
+   gtk_popover_bind_model (GTK_POPOVER (priv->popover),
+                           G_MENU_MODEL (priv->menu),
+                           NULL);
++  gtk_widget_insert_action_group (priv->popover, "app-btn", G_ACTION_GROUP (priv->action_map));
++  gtk_popover_set_relative_to (GTK_POPOVER (priv->popover), NULL);
++  g_signal_connect (priv->popover, "hide", G_CALLBACK (on_popover_hidden), NULL);
+ }
+ 
+ 
+diff --git a/src/app-grid.c b/src/app-grid.c
+index 4224fcb..4410df5 100644
+--- a/src/app-grid.c
++++ b/src/app-grid.c
+@@ -436,10 +436,16 @@ phosh_app_grid_init (PhoshAppGrid *self)
+   PhoshAppGridPrivate *priv = phosh_app_grid_get_instance_private (self);
+   GtkSortListModel *sorted;
+   PhoshFavoriteListModel *favorites;
++  GtkWidget *viewport;
+   g_autoptr (GAction) action = NULL;
+ 
+   gtk_widget_init_template (GTK_WIDGET (self));
+ 
++  /* The grid and its parents have no background of their own, let a patched GTK copy instead of blend */
++  viewport = gtk_bin_get_child (GTK_BIN (priv->scrolled_window));
++  if (GTK_IS_VIEWPORT (viewport))
++    g_object_set_data (G_OBJECT (viewport), "gtk-viewport-nothing-below", GINT_TO_POINTER (TRUE));
++
+   favorites = phosh_favorite_list_model_get_default ();
+ 
+   gtk_flow_box_bind_model (GTK_FLOW_BOX (priv->favs),
+diff --git a/src/arrow.c b/src/arrow.c
+index 80133df..797a5a9 100644
+--- a/src/arrow.c
++++ b/src/arrow.c
+@@ -182,6 +182,9 @@ phosh_arrow_set_progress (PhoshArrow *self,
+ {
+   g_return_if_fail (PHOSH_IS_ARROW (self));
+ 
++  if (G_APPROX_VALUE (self->progress, progress, 0.0005))
++    return;
++
+   self->progress = progress;
+   gtk_widget_queue_draw (GTK_WIDGET (self));
+ 
+diff --git a/src/background-image.c b/src/background-image.c
+index f019229..bfce3b0 100644
+--- a/src/background-image.c
++++ b/src/background-image.c
+@@ -11,6 +11,7 @@
+ #include "phosh-config.h"
+ 
+ #include "background-image.h"
++#include "util.h"
+ 
+ #include <gtk/gtk.h>
+ #include <gio/gio.h>
+@@ -32,6 +33,9 @@ struct _PhoshBackgroundImage {
+ 
+   GFile             *file;
+   GdkPixbuf         *pixbuf;
++  GdkPixbuf         *reduced;
++  gboolean           reducing;
++  GPtrArray         *scaled;
+   GTimer            *load_timer;
+ };
+ 
+@@ -136,6 +140,8 @@ phosh_background_image_finalize (GObject *object)
+ 
+   g_clear_object (&self->file);
+   g_clear_object (&self->pixbuf);
++  g_clear_object (&self->reduced);
++  g_clear_pointer (&self->scaled, g_ptr_array_unref);
+   g_clear_pointer (&self->load_timer, g_timer_destroy);
+ 
+   G_OBJECT_CLASS (phosh_background_image_parent_class)->finalize (object);
+@@ -210,6 +216,104 @@ phosh_background_image_new_finish (GAsyncResult *res, GError **error)
+   return PHOSH_BACKGROUND_IMAGE (object);
+ }
+ 
++typedef struct {
++  GdkPixbuf *src;
++  int        size;
++} ReduceData;
++
++
++static void
++reduce_data_free (ReduceData *data)
++{
++  g_object_unref (data->src);
++  g_free (data);
++}
++
++
++static void
++reduce_thread (GTask *task, gpointer source, gpointer task_data, GCancellable *cancel)
++{
++  ReduceData *data = task_data;
++  int width = gdk_pixbuf_get_width (data->src), height = gdk_pixbuf_get_height (data->src);
++  double factor = data->size / (double) MIN (width, height);
++
++  g_task_return_pointer (task,
++                         gdk_pixbuf_scale_simple (data->src,
++                                                  MAX (1, (int) (width * factor + 0.5)),
++                                                  MAX (1, (int) (height * factor + 0.5)),
++                                                  GDK_INTERP_BILINEAR),
++                         g_object_unref);
++}
++
++
++static void
++on_reduced (GObject *source, GAsyncResult *res, gpointer unused)
++{
++  PhoshBackgroundImage *self = PHOSH_BACKGROUND_IMAGE (source);
++
++  self->reducing = FALSE;
++  g_clear_object (&self->reduced);
++  self->reduced = g_task_propagate_pointer (G_TASK (res), NULL);
++}
++
++
++/**
++ * phosh_background_image_get_scaled:
++ * @self: The background image
++ * @width: The width to cover
++ * @height: The height to cover
++ *
++ * Gets the image scaled and cropped to the given size. The last sizes are kept
++ * and a copy just large enough for both orientations is made in a thread, so
++ * that rotating the screen does not scale the full image in the main loop.
++ *
++ * Returns:(transfer full)(nullable): The pixbuf
++ */
++GdkPixbuf *
++phosh_background_image_get_scaled (PhoshBackgroundImage *self, int width, int height)
++{
++  GdkPixbuf *scaled, *src;
++  int need = MAX (width, height), have;
++
++  g_return_val_if_fail (PHOSH_IS_BACKGROUND_IMAGE (self), NULL);
++  g_return_val_if_fail (GDK_IS_PIXBUF (self->pixbuf), NULL);
++
++  if (!self->scaled)
++    self->scaled = g_ptr_array_new_with_free_func (g_object_unref);
++
++  for (guint i = 0; i < self->scaled->len; i++) {
++    scaled = g_ptr_array_index (self->scaled, i);
++    if (gdk_pixbuf_get_width (scaled) == width && gdk_pixbuf_get_height (scaled) == height)
++      return g_object_ref (scaled);
++  }
++
++  have = self->reduced ? MIN (gdk_pixbuf_get_width (self->reduced),
++                              gdk_pixbuf_get_height (self->reduced)) : 0;
++  src = have >= need ? self->reduced : self->pixbuf;
++  scaled = phosh_utils_pixbuf_scale_to_min (src, width, height);
++  if (!scaled)
++    return NULL;
++
++  if (self->scaled->len >= 6)
++    g_ptr_array_remove_index (self->scaled, 0);
++  g_ptr_array_add (self->scaled, g_object_ref (scaled));
++
++  if (have < need && !self->reducing &&
++      MIN (gdk_pixbuf_get_width (self->pixbuf), gdk_pixbuf_get_height (self->pixbuf)) > need) {
++    g_autoptr (GTask) task = g_task_new (self, NULL, on_reduced, NULL);
++    ReduceData *data = g_new0 (ReduceData, 1);
++
++    data->src = g_object_ref (self->pixbuf);
++    data->size = need;
++    self->reducing = TRUE;
++    g_task_set_task_data (task, data, (GDestroyNotify) reduce_data_free);
++    g_task_run_in_thread (task, reduce_thread);
++  }
++
++  return scaled;
++}
++
++
+ /**
+  * phosh_background_image_get_pixbuf:
+  * @self: The background image
+diff --git a/src/background-image.h b/src/background-image.h
+index 41e2113..a2d38cb 100644
+--- a/src/background-image.h
++++ b/src/background-image.h
+@@ -25,6 +25,9 @@ void                      phosh_background_image_new                    (GFile
+                                                                          gpointer              user_data);
+ PhoshBackgroundImage     *phosh_background_image_new_finish             (GAsyncResult          *res,
+                                                                          GError               **error);
++GdkPixbuf                *phosh_background_image_get_scaled             (PhoshBackgroundImage *self,
++                                                                         int                   width,
++                                                                         int                   height);
+ GdkPixbuf                *phosh_background_image_get_pixbuf             (PhoshBackgroundImage *self);
+ GFile                    *phosh_background_image_get_file               (PhoshBackgroundImage *self);
+ 
+diff --git a/src/background.c b/src/background.c
+index 19245c9..116fcce 100644
+--- a/src/background.c
++++ b/src/background.c
+@@ -188,9 +188,7 @@ image_background (PhoshBackgroundImage    *image,
+     G_GNUC_FALLTHROUGH;
+   case G_DESKTOP_BACKGROUND_STYLE_ZOOM:
+   default:
+-    scaled_bg = phosh_utils_pixbuf_scale_to_min (phosh_background_image_get_pixbuf (image),
+-                                                 width,
+-                                                 height);
++    scaled_bg = phosh_background_image_get_scaled (image, width, height);
+     break;
+   }
+ 
+diff --git a/src/stylesheet/common.css b/src/stylesheet/common.css
+index 07f46fc..9fd7652 100644
+--- a/src/stylesheet/common.css
++++ b/src/stylesheet/common.css
+@@ -482,7 +482,7 @@ phosh-lockscreen-bg {
+ .phosh-lockscreen-arrow {
+   transition: 400ms linear;
+   animation: pulsate 1.8s ease-out;
+-  animation-iteration-count: 15;
++  animation-iteration-count: 3;
+ }
+ 
+ .phosh-lockscreen-arrow + label {
+@@ -1213,6 +1213,7 @@ scale trough > highlight {
+ }
+ 
+ scale trough slider {
++  box-shadow: none;
+   border-width: 1px;
+   border-style: solid;
+   border-color: shade(@phosh_fg_color, 0.9);
+diff --git a/src/ui/top-panel.ui b/src/ui/top-panel.ui
+index 6b45844..76475ea 100644
+--- a/src/ui/top-panel.ui
++++ b/src/ui/top-panel.ui
+@@ -204,7 +204,7 @@
+         <child>
+           <object class="GtkStack" id="stack">
+             <property name="visible">1</property>
+-            <property name="transition-type">crossfade</property>
++            <property name="transition-type">none</property>
+             <child>
+               <object class="GtkBox" id="top_bar_bin">
+                 <property name="visible">1</property>
+-- 
+2.50.1
+

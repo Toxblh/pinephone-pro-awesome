@@ -1,0 +1,77 @@
+From 86007427f65bbfbd6c5f0bd0626ebc032b8704e1 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sat, 26 Dec 2026 04:11:33 +0000
+Subject: [PATCH 29/38] usb: typec: fusb302: do not set up CC again to change
+ Rp
+
+A PD 3.0 source changes Rp before and after each message exchange that it
+starts, to tell the sink when it may send. tcpm_set_cc() then switches the
+toggling off again, writes the pull-ups, the masks and the threshold: 15
+transfers, 8 ms at 100 kHz, two times for each exchange. Six or more of
+them are needed to get a DisplayPort dock going.
+
+It also sets both CC lines to open in the state that TCPM can read. The
+next CC event of any kind looks like a detach then.
+
+If the port is a connected source already, write the current and the
+threshold only, and leave the CC state alone. Keep the order of the two
+such that the voltage on Rd stays below the threshold all the time.
+---
+ drivers/usb/typec/tcpm/fusb302.c | 34 ++++++++++++++++++++++++++++++++
+ 1 file changed, 34 insertions(+)
+
+diff --git a/drivers/usb/typec/tcpm/fusb302.c b/drivers/usb/typec/tcpm/fusb302.c
+index 3308876a9..41094e5c2 100644
+--- a/drivers/usb/typec/tcpm/fusb302.c
++++ b/drivers/usb/typec/tcpm/fusb302.c
+@@ -703,6 +703,30 @@ static const enum src_current_status cc_src_current[] = {
+ 
+ static int fusb302_update_src_cc(struct fusb302_chip *chip);
+ 
++/*
++ * Change Rp of a connected source. The threshold for a detach goes up before
++ * the current and comes down after it, so that Rd never looks like open.
++ */
++static int fusb302_change_rp(struct fusb302_chip *chip, enum typec_cc_status cc)
++{
++	enum src_current_status new = cc_src_current[cc];
++	u8 rd_mda = rd_mda_value[new];
++	bool up = rd_mda > rd_mda_value[chip->src_current_status];
++	int ret;
++
++	if (up) {
++		ret = fusb302_i2c_write(chip, FUSB_REG_MEASURE, rd_mda);
++		if (ret < 0)
++			return ret;
++	}
++
++	ret = fusb302_set_src_current(chip, new);
++	if (ret < 0 || up)
++		return ret;
++
++	return fusb302_i2c_write(chip, FUSB_REG_MEASURE, rd_mda);
++}
++
+ static int tcpm_set_cc(struct tcpc_dev *dev, enum typec_cc_status cc)
+ {
+ 	struct fusb302_chip *chip = container_of(dev, struct fusb302_chip,
+@@ -715,6 +739,16 @@ static int tcpm_set_cc(struct tcpc_dev *dev, enum typec_cc_status cc)
+ 	int ret = 0;
+ 
+ 	mutex_lock(&chip->lock);
++
++	/* PD is on and we are the source already: only the current changes */
++	if (chip->pd_rx_on && chip->intr_comp_chng &&
++	    (cc == TYPEC_CC_RP_DEF || cc == TYPEC_CC_RP_1_5 ||
++	     cc == TYPEC_CC_RP_3_0)) {
++		ret = fusb302_change_rp(chip, cc);
++		fusb302_log(chip, "Rp := %s, ret=%d", typec_cc_status_name[cc], ret);
++		goto done;
++	}
++
+ 	switch (cc) {
+ 	case TYPEC_CC_OPEN:
+ 		break;
+-- 
+2.50.1
+

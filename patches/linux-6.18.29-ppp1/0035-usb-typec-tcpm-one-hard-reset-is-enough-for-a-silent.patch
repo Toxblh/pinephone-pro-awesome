@@ -1,0 +1,91 @@
+From 9b78b4c27ec0d90a8b054d1e6f6b3a699105994a Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sat, 26 Dec 2026 04:11:40 +0000
+Subject: [PATCH 35/38] usb: typec: tcpm: one hard reset is enough for a silent
+ charger
+
+A sink that gets no Source_Capabilities sends two hard resets before it
+takes the port for a plain 5 V one. Each costs a second: 650 ms for VBUS,
+which a plain charger does not switch off, and 310 ms to wait for the
+capabilities. The port gets ready, and its type visible to user space, only
+after that.
+
+Remember if the partner has shown any sign of PD since it was attached: a
+message, a GoodCRC or a hard reset. If there was none, stop after the first
+hard reset. All timers stay as they are, and a partner that does speak PD
+still gets both hard resets and the error recovery.
+
+A slow PD source is not lost. The receiver stays on in SNK_READY, and
+capabilities that come later start the negotiation there. The Rockchip
+vendor driver sends no more than one hard reset either.
+---
+ drivers/usb/typec/tcpm/tcpm.c | 18 ++++++++++++++++++
+ 1 file changed, 18 insertions(+)
+
+diff --git a/drivers/usb/typec/tcpm/tcpm.c b/drivers/usb/typec/tcpm/tcpm.c
+index 858ee5167..9601237e7 100644
+--- a/drivers/usb/typec/tcpm/tcpm.c
++++ b/drivers/usb/typec/tcpm/tcpm.c
+@@ -440,6 +440,7 @@ struct tcpm_port {
+ 	unsigned int message_id;
+ 	unsigned int caps_count;
+ 	unsigned int hard_reset_count;
++	bool partner_answers_pd;	/* any sign of PD since attach */
+ 	bool pd_capable;
+ 	bool explicit_contract;
+ 	unsigned int rx_msgid;
+@@ -1024,6 +1025,9 @@ static int tcpm_pd_transmit(struct tcpm_port *port,
+ 
+ 	switch (port->tx_status) {
+ 	case TCPC_TX_SUCCESS:
++		/* A message is successful with a GoodCRC only */
++		if (msg && tx_sop_type == TCPC_TX_SOP)
++			port->partner_answers_pd = true;
+ 		switch (tx_sop_type) {
+ 		case TCPC_TX_SOP_PRIME:
+ 			port->message_id_prime = (port->message_id_prime + 1) &
+@@ -3772,6 +3776,9 @@ static void tcpm_pd_rx_handler(struct kthread_work *work)
+ 		enum pd_ctrl_msg_type type = pd_header_type_le(msg->header);
+ 		unsigned int msgid = pd_header_msgid_le(msg->header);
+ 
++		if (rx_sop_type == TCPC_TX_SOP)
++			port->partner_answers_pd = true;
++
+ 		/*
+ 		 * Drop SOP' messages if cannot receive via
+ 		 * tcpm_can_communicate_sop_prime
+@@ -4566,6 +4573,7 @@ static void tcpm_reset_port(struct tcpm_port *port)
+ 	tcpm_typec_disconnect(port);
+ 	port->attached = false;
+ 	port->pd_capable = false;
++	port->partner_answers_pd = false;
+ 	port->pps_data.supported = false;
+ 	tcpm_set_partner_usb_comm_capable(port, false);
+ 
+@@ -4697,6 +4705,15 @@ static void tcpm_acc_detach(struct tcpm_port *port)
+ 
+ static inline enum tcpm_state hard_reset_state(struct tcpm_port *port)
+ {
++	/*
++	 * A plain 5 V charger never answers. One hard reset is needed, for a
++	 * source that is still in a contract from before a reboot. If it does
++	 * not wake up a source, the next one will not do it either.
++	 */
++	if (port->hard_reset_count > 0 && !port->partner_answers_pd &&
++	    (port->state == SNK_WAIT_CAPABILITIES ||
++	     port->state == SNK_WAIT_CAPABILITIES_TIMEOUT))
++		return SNK_READY;
+ 	if (port->hard_reset_count < PD_N_HARD_RESET_COUNT)
+ 		return HARD_RESET_SEND;
+ 	if (port->pd_capable)
+@@ -6456,6 +6473,7 @@ static void _tcpm_pd_vbus_vsafe0v(struct tcpm_port *port)
+ static void _tcpm_pd_hard_reset(struct tcpm_port *port)
+ {
+ 	tcpm_log_force(port, "Received hard reset");
++	port->partner_answers_pd = true;
+ 	if (port->bist_request == BDO_MODE_TESTDATA && port->tcpc->set_bist_data)
+ 		port->tcpc->set_bist_data(port->tcpc, false);
+ 
+-- 
+2.50.1
+

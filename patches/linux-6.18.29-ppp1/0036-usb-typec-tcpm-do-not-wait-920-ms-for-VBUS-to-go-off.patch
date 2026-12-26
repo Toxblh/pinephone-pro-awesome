@@ -1,0 +1,79 @@
+From 4984667ebc4dae730d9a732c0b47e7910ec6b308 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sat, 26 Dec 2026 04:11:42 +0000
+Subject: [PATCH 36/38] usb: typec: tcpm: do not wait 920 ms for VBUS to go off
+ at probe
+
+At probe TCPM resets the port for a clean start, and then waits up to
+tPSSourceOff for the partner to switch VBUS off. With a plain charger this
+never happens, so each boot with a charger costs the full 920 ms. The timer
+is not made for this either, it belongs to the power role swap.
+
+If the port is not self powered, PORT_RESET keeps Rd on so that the board
+does not lose its supply. The source sees no detach and has no reason to
+switch VBUS off: do not wait at all.
+
+If the port is self powered, CC was open for tErrorRecovery. A source has
+to remove VBUS within tSafe0V of 650 ms after that. tErrorRecovery and the
+CC debounce of the next attach are a part of this time, 350 ms are left
+with the default debounce. A source which is quicker ends the wait at once,
+as before.
+
+ERROR_RECOVERY of a running system keeps the long time: vbus_never_low is
+set only from probe until the first contact with a partner.
+---
+ drivers/usb/typec/tcpm/tcpm.c | 31 ++++++++++++++++++++++++++++---
+ 1 file changed, 28 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/usb/typec/tcpm/tcpm.c b/drivers/usb/typec/tcpm/tcpm.c
+index 9601237e7..bb3bcd03b 100644
+--- a/drivers/usb/typec/tcpm/tcpm.c
++++ b/drivers/usb/typec/tcpm/tcpm.c
+@@ -4822,6 +4822,27 @@ static void tcpm_set_initial_negotiated_rev(struct tcpm_port *port)
+ 	port->negotiated_rev_prime = port->negotiated_rev;
+ }
+ 
++/*
++ * vbus_never_low means that PORT_RESET is the one at probe, to get a clean
++ * start with a partner that was connected before. How long to wait for the
++ * partner to switch VBUS off?
++ */
++static unsigned int tcpm_probe_vbus_off_time(struct tcpm_port *port)
++{
++	/* PORT_RESET keeps Rd on, so no source sees a detach */
++	if (!port->self_powered)
++		return 0;
++
++	/*
++	 * The port was open for tErrorRecovery. A Type-C source has to be at
++	 * vSafe0V within tSafe0V, and then the state changes at once. If VBUS
++	 * stays longer it is a charger that cannot switch it. TCPM looks at
++	 * VBUS only after the next CC debounce, so this time counts too.
++	 */
++	return PD_T_SAFE_0V - PD_T_ERROR_RECOVERY -
++	       min_t(u32, port->timings.cc_debounce_time, PD_T_CC_DEBOUNCE);
++}
++
+ static void run_state_machine(struct tcpm_port *port)
+ {
+ 	int ret;
+@@ -5916,9 +5937,13 @@ static void run_state_machine(struct tcpm_port *port)
+ 			       PD_T_ERROR_RECOVERY);
+ 		break;
+ 	case PORT_RESET_WAIT_OFF:
+-		tcpm_set_state(port,
+-			       tcpm_default_state(port),
+-			       port->vbus_present ? port->timings.ps_src_off_time : 0);
++		if (!port->vbus_present)
++			msecs = 0;
++		else if (port->vbus_never_low)
++			msecs = tcpm_probe_vbus_off_time(port);
++		else
++			msecs = port->timings.ps_src_off_time;
++		tcpm_set_state(port, tcpm_default_state(port), msecs);
+ 		break;
+ 
+ 	/* AMS intermediate state */
+-- 
+2.50.1
+

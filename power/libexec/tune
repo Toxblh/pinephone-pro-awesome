@@ -1,0 +1,64 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# tune on|off: fixed kernel settings of ppp-power. Old values are kept in /run/ppp-power-tune until "off";
+# a restart of the phone forgets both. File format: path, old value, our value.
+R=${PPP_ROOT:-}
+S=$R/run/ppp-power-tune
+conf() { sed -n "s/^$1=//p" "$R/etc/ppp-power.conf" 2>/dev/null | tail -n 1 | sed 's/#.*//; s/["'\'']//g; s/[[:space:]]*$//'; }
+is() { [ "$(conf "$1")" = on ]; }
+number() { v=$(conf "$1"); case $v in ''|*[!0-9]*) v=$2;; esac; echo "$v"; }
+put() { # put PATH VALUE
+  p=$1; [ -w "$R$p" ] || { echo "skipped, not here: $p" >&2; return 0; }
+  old=$(cat "$R$p"); [ "$old" != "$2" ] || return 0
+  printf '%s %s %s\n' "$p" "$old" "$2" >> "$S/values"
+  echo "$2" > "$R$p" || echo "refused: $2 for $p" >&2
+}
+C=/sys/devices/system/cpu/cpufreq
+TAIL=${PPP_WIFI_TAIL:-${0%/*}/wifi-tail}
+
+on() {
+  [ ! -d "$S" ] || off
+  mkdir -p "$S"; : > "$S/values"
+  if is SCHEDUTIL; then
+    for n in policy0 policy4; do
+      q=$C/$n; g=$(cat "$R$q/scaling_governor" 2>/dev/null) || continue
+      grep -qw schedutil "$R$q/scaling_available_governors" || continue
+      if [ "$g" != schedutil ]; then            # its own settings are lost with a governor: keep them too
+        mkdir -p "$S/governor/$n/$g"
+        for f in "$R$q/$g"/*; do [ ! -w "$f" ] || cat "$f" > "$S/governor/$n/$g/${f##*/}"; done
+        echo schedutil > "$R$q/scaling_governor"
+        rate=$R$q/schedutil/rate_limit_us; [ ! -w "$rate" ] || number SCHEDUTIL_RATE_US 2000 > "$rate"
+      else
+        put "$q/schedutil/rate_limit_us" "$(number SCHEDUTIL_RATE_US 2000)"
+      fi
+    done
+  fi
+  if is EMMC_TAIL; then
+    put /sys/bus/platform/devices/fe330000.mmc/power/autosuspend_delay_ms "$(number EMMC_TAIL_MS 200)"
+  fi
+  if is LRU_GEN; then put /sys/kernel/mm/lru_gen/min_ttl_ms "$(number LRU_GEN_MIN_TTL_MS 1000)"; fi
+  if is WIFI_TAIL; then                         # later cards: 80-ppp-power-wifi.rules
+    w=$("$TAIL" wlan0 2>/dev/null) || w=
+    if [ -n "$w" ]; then echo "$w" > "$S/wifi"; "$TAIL" wlan0 "$(number WIFI_TAIL_MS 200)" || true; fi
+  fi
+  return 0
+}
+
+off() {
+  [ -d "$S" ] || return 0
+  while read -r p old ours; do
+    if [ "$(cat "$R$p" 2>/dev/null)" = "$ours" ]; then echo "$old" > "$R$p"
+    else echo "changed by somebody else, left alone: $p" >&2; fi
+  done < "$S/values"
+  for d in "$S"/governor/*/*; do
+    [ -d "$d" ] || continue
+    g=${d##*/}; n=${d%/*}; n=${n##*/}; q=$R$C/$n
+    [ "$(cat "$q/scaling_governor")" = schedutil ] || { echo "governor of $n changed by somebody else" >&2; continue; }
+    echo "$g" > "$q/scaling_governor"
+    for f in "$d"/*; do [ ! -e "$q/$g/${f##*/}" ] || cat "$f" > "$q/$g/${f##*/}"; done
+  done
+  # The old time cannot be read; 2 s is what the driver uses when nobody sets one.
+  case $(cat "$S/wifi" 2>/dev/null) in on) "$TAIL" wlan0 2000;; off) "$TAIL" wlan0 off;; esac
+  rm -rf "$S"
+}
+case $1 in on|off) "$1";; *) echo "usage: tune on|off" >&2; exit 2;; esac

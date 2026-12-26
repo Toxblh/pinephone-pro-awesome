@@ -1,0 +1,66 @@
+From 0ce4db48395c867fd6d8bd8a60ae0ff87e7de2e7 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sat, 26 Dec 2026 03:50:10 +0000
+Subject: [PATCH 8/9] screen-saver-manager: Keep the screen dark on quiet
+ wakeups
+
+When the system only woke up to fetch messages /run/ppp-doze/quiet exists.
+---
+ src/screen-saver-manager.c | 20 ++++++++++++++++++++
+ 1 file changed, 20 insertions(+)
+
+diff --git a/src/screen-saver-manager.c b/src/screen-saver-manager.c
+index 9f9439f..222a0a1 100644
+--- a/src/screen-saver-manager.c
++++ b/src/screen-saver-manager.c
+@@ -23,6 +23,9 @@
+ 
+ #define LONG_PRESS_TIMEOUT 1 /* seconds */
+ 
++/* Exists while the system is only awake to fetch messages */
++#define QUIET_WAKEUP_FILE "/run/ppp-doze/quiet"
++
+ /**
+  * PhoshScreenSaverManager:
+  *
+@@ -89,6 +92,7 @@ typedef struct _PhoshScreenSaverManager
+   guint    lock_delay_timer_id;
+   int      inhibit_pwr_btn_fd;
+   int      inhibit_suspend_fd;
++  gboolean inhibit_suspend_skipped;
+   PhoshMonitor *primary_monitor;
+ 
+   PhoshDBusLoginSession *logind_session_proxy;
+@@ -558,6 +562,16 @@ on_logind_prepare_for_sleep (PhoshScreenSaverManager *self,
+   } else {
+     PhoshIdleManager *idle_manager;
+ 
++    /* Woken up by the clock to fetch messages: keep the screen dark, a key press still
++     * unblanks. Don't take the suspend inhibitor either: it's only dropped when the screen gets
++     * blanked and would delay the next suspend until logind's timeout. */
++    if (g_file_test (QUIET_WAKEUP_FILE, G_FILE_TEST_EXISTS)) {
++      g_debug ("Quiet wakeup, not waking up screen");
++      self->inhibit_suspend_skipped = TRUE;
++      return;
++    }
++
++    self->inhibit_suspend_skipped = FALSE;
+     phosh_screen_saver_manager_wakeup_screen (self);
+ 
+     idle_manager = phosh_idle_manager_get_default ();
+@@ -824,6 +838,12 @@ on_primary_monitor_power_mode_changed (PhoshScreenSaverManager *self,
+     arm_lock_delay_timer (self, active, self->lock_enabled);
+   } else {
+     unarm_lock_delay_timer (self, "power mode change");
++
++    /* The quiet wakeup became a regular one */
++    if (self->inhibit_suspend_skipped && self->logind_manager_proxy) {
++      self->inhibit_suspend_skipped = FALSE;
++      phosh_screen_saver_manager_inhibit_suspend (self);
++    }
+   }
+ }
+ 
+-- 
+2.50.1
+

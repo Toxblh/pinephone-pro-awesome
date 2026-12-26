@@ -1,0 +1,51 @@
+From 746b80d6c22dc76df5ef1b8dc405ce390ec73217 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sat, 26 Dec 2026 03:50:10 +0000
+Subject: [PATCH 2/9] app-tracker: Fix use-after-free when an app doesn't start
+ in time
+
+The state got written to after it was removed from the hash table, and as its
+timeout was still set the timeout source got removed twice.
+
+Backport of upstream commit 19f233f0.
+---
+ src/app-tracker.c | 10 ++++++----
+ 1 file changed, 6 insertions(+), 4 deletions(-)
+
+diff --git a/src/app-tracker.c b/src/app-tracker.c
+index a23feb4..c3dc5f4 100644
+--- a/src/app-tracker.c
++++ b/src/app-tracker.c
+@@ -109,12 +109,14 @@ on_startup_timeout (gpointer data)
+     g_warning ("Hit timeout for '%s' with startup id: '%s' although it's up",
+                g_app_info_get_name (G_APP_INFO (state->info)),
+                state->startup_id);
+-    goto out;
++    state->timeout_id = 0;
++    return G_SOURCE_REMOVE;
+   }
+ 
+   if (!g_hash_table_contains (state->tracker->apps, state->startup_id)) {
+     g_warning ("No info for startup_id '%s' found", state->startup_id);
+-    goto out;
++    state->timeout_id = 0;
++    return G_SOURCE_REMOVE;
+   }
+ 
+   /* We got a "launched" signal but the compositor never reported the app as up */
+@@ -123,10 +125,10 @@ on_startup_timeout (gpointer data)
+              state->startup_id);
+ 
+   g_signal_emit (state->tracker, signals[APP_FAILED], 0, state->info, state->startup_id);
++  /* The source ends with our return value, don't let freeing the state remove it too */
++  state->timeout_id = 0;
+   g_hash_table_remove (state->tracker->apps, state->startup_id);
+ 
+- out:
+-  state->timeout_id = 0;
+   return G_SOURCE_REMOVE;
+ }
+ 
+-- 
+2.50.1
+

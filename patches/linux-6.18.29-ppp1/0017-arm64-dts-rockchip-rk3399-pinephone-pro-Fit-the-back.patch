@@ -1,0 +1,58 @@
+From e907093644726f9ccf85e9df116bc4f70984feee Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sat, 26 Dec 2026 03:45:32 +0000
+Subject: [PATCH 17/38] arm64: dts: rockchip: rk3399-pinephone-pro: Fit the
+ backlight to the eye
+
+The brightness levels are 100 equal steps of the LED current. The eye does
+not see it like this: 30 % of the current looks like more than half of the
+full brightness, so the lower half of the slider burns power for little,
+and the few levels for the night are coarse and end at 1 %.
+
+Use the curve from the newer kernel tree for this phone by Ondrej Jirman,
+without its first level, which is no light at all: the automatic
+brightness can go down to level 0 in a dark room. One step is interpolated
+between each two, so there are 101 levels. Level 30 is now 6.7 % of the
+current instead of 31 %.
+
+The default of 58 gives the same light as the old default of 25. A level
+that user space has saved has to be set again once.
+---
+ .../dts/rockchip/rk3399-pinephone-pro.dts     | 20 +++++++++----------
+ 1 file changed, 9 insertions(+), 11 deletions(-)
+
+diff --git a/arch/arm64/boot/dts/rockchip/rk3399-pinephone-pro.dts b/arch/arm64/boot/dts/rockchip/rk3399-pinephone-pro.dts
+index fb4a95a93..c0e8fd38b 100644
+--- a/arch/arm64/boot/dts/rockchip/rk3399-pinephone-pro.dts
++++ b/arch/arm64/boot/dts/rockchip/rk3399-pinephone-pro.dts
+@@ -207,18 +207,16 @@ ppkb_battery: keyboard-battery {
+ 	backlight: backlight {
+ 		compatible = "pwm-backlight";
+ 		pwms = <&pwm0 0 50000 0>;
++		/* steps that look equal to the eye, from 0.5 to 100 % current */
+ 		brightness-levels =
+-			<500 1000 1500 2000 2500 3000 3500 4000 4500 5000
+-			5500 6000 6500 7000 7500 8000 8500 9000 9500 10000
+-			10500 11000 11500 12000 12500 13000 13500 14000 14500 15000
+-			15500 16000 16500 17000 17500 18000 18500 19000 19500 20000
+-			20500 21000 21500 22000 22500 23000 23500 24000 24500 25000
+-			25500 26000 26500 27000 27500 28000 28500 29000 29500 30000
+-			30500 31000 31500 32000 32500 33000 33500 34000 34500 35000
+-			35500 36000 36500 37000 37500 38000 38500 39000 39500 40000
+-			40500 41000 41500 42000 42500 43000 43500 44000 44500 45000
+-			45500 46000 46500 47000 47500 48000 48500 49000 49500 50000>;
+-		default-brightness-level = <25>;
++			<250 360 470 580 690 810 949 1110 1294 1502
++			1737 1998 2289 2610 2964 3351 3774 4233 4731
++			5268 5847 6467 7133 7845 8604 9412 10271 11182
++			12146 13164 14239 15374 16568 17822 19140 20521
++			21969 23483 25068 26722 28447 30247 32121 34071
++			36099 38210 40400 42669 45026 47468 50000>;
++		num-interpolated-steps = <2>;
++		default-brightness-level = <58>;
+ 	};
+ 
+ 	gpio-keys {
+-- 
+2.50.1
+

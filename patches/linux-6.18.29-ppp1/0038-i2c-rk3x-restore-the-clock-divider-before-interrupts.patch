@@ -1,0 +1,45 @@
+From 370a1e1f0f8fa79564115d8f443a7edd4526ed5a Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sat, 26 Dec 2026 04:57:34 +0000
+Subject: [PATCH 38/38] i2c: rk3x: restore the clock divider before interrupts
+ come back
+
+In deep sleep of the RK3399 the controller loses its clock divider. The
+driver writes it again in the normal resume phase, but the interrupts of the
+devices on the bus are enabled before that. If the PMIC has woken the system
+its level interrupt is active, and every read of its status in this time
+fails with -ENXIO. On the PinePhone Pro an alarm of the RTC gives about 2000
+failed reads, which take 1.4 s of the resume. In the end the kernel says
+
+  irq 54: nobody cared (try booting with the "irqpoll" option)
+  Disabling IRQ #54
+
+and the PMIC has no interrupts any more: no alarm, no charger events.
+
+Restore the divider in the noirq phase, as the Rockchip vendor driver does.
+---
+ drivers/i2c/busses/i2c-rk3x.c | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/i2c/busses/i2c-rk3x.c b/drivers/i2c/busses/i2c-rk3x.c
+index d4e919644..7aafefa14 100644
+--- a/drivers/i2c/busses/i2c-rk3x.c
++++ b/drivers/i2c/busses/i2c-rk3x.c
+@@ -1394,7 +1394,13 @@ static void rk3x_i2c_remove(struct platform_device *pdev)
+ 	clk_unprepare(i2c->clk);
+ }
+ 
+-static SIMPLE_DEV_PM_OPS(rk3x_i2c_pm_ops, NULL, rk3x_i2c_resume);
++/*
++ * The divider is lost in deep sleep. Interrupts of devices on the bus come as
++ * soon as the noirq phase is over, so it has to be back by then.
++ */
++static const struct dev_pm_ops rk3x_i2c_pm_ops = {
++	SET_NOIRQ_SYSTEM_SLEEP_PM_OPS(NULL, rk3x_i2c_resume)
++};
+ 
+ static struct platform_driver rk3x_i2c_driver = {
+ 	.probe   = rk3x_i2c_probe,
+-- 
+2.50.1
+

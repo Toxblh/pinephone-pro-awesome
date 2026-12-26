@@ -1,0 +1,104 @@
+From 9bbb5da47e959ed9689a1d4e2c4a7cae14b4a439 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sat, 26 Dec 2026 04:11:32 +0000
+Subject: [PATCH 28/38] usb: typec: fusb302: report a sink that is there when
+ Rp goes on
+
+A port that prefers the sink role first tries to be a sink (Try.SNK), then
+puts Rp back and waits for Rd in TryWait.SRC. The driver sets CC1 and CC2
+to open when Rp goes on, and the only interrupt it enables is used to see
+the sink go away. A USB stick or a dock without a power supply holds Rd all
+the time, so nothing changes and TCPM is never told. It waits for tDRPTry
+(100 ms), goes back to toggling, finds the sink once more and starts the
+debounce from the beginning.
+
+Measure both CC pins after Rp goes on and report the sink. TCPM then goes
+to SRC_TRYWAIT_DEBOUNCE at once, and the debounce time stays complete. Do
+it only while PD, VCONN and VBUS are off: on a running connection TCPM
+changes Rp to tell the sink when it may send, and CC must be left alone.
+---
+ drivers/usb/typec/tcpm/fusb302.c | 54 ++++++++++++++++++++++++++++++++
+ 1 file changed, 54 insertions(+)
+
+diff --git a/drivers/usb/typec/tcpm/fusb302.c b/drivers/usb/typec/tcpm/fusb302.c
+index 27ab97f65..3308876a9 100644
+--- a/drivers/usb/typec/tcpm/fusb302.c
++++ b/drivers/usb/typec/tcpm/fusb302.c
+@@ -701,6 +701,8 @@ static const enum src_current_status cc_src_current[] = {
+ 	[TYPEC_CC_RP_3_0]	= SRC_CURRENT_HIGH,
+ };
+ 
++static int fusb302_update_src_cc(struct fusb302_chip *chip);
++
+ static int tcpm_set_cc(struct tcpc_dev *dev, enum typec_cc_status cc)
+ {
+ 	struct fusb302_chip *chip = container_of(dev, struct fusb302_chip,
+@@ -784,6 +786,16 @@ static int tcpm_set_cc(struct tcpc_dev *dev, enum typec_cc_status cc)
+ 		}
+ 		chip->intr_comp_chng = true;
+ 		chip->intr_bc_lvl = false;
++
++		/*
++		 * COMP_CHNG tells about a sink that goes away, but not about
++		 * one that is there already. If this is the start of a new
++		 * connection, look for it now. On a running one TCPM changes
++		 * Rp for collision avoidance only, do not touch CC then.
++		 */
++		if (!chip->pd_rx_on && !chip->vconn_on && !chip->vbus_on &&
++		    fusb302_update_src_cc(chip) < 0)
++			fusb302_log(chip, "cannot measure CC as SRC");
+ 		break;
+ 	case TYPEC_CC_RD:
+ 		ret = fusb302_i2c_mask_write(chip, FUSB_REG_MASK,
+@@ -1437,6 +1449,48 @@ static int fusb302_get_src_cc_status(struct fusb302_chip *chip,
+ 	return 0;
+ }
+ 
++/*
++ * Look for a sink with Rp on, in the orientation that is known from the last
++ * toggling, and report it to TCPM.
++ */
++static int fusb302_update_src_cc(struct fusb302_chip *chip)
++{
++	enum typec_cc_polarity polarity = chip->cc_polarity;
++	enum typec_cc_status active, other;
++	int ret, err;
++
++	/* The active pin comes last, so that Rp is off there only once */
++	ret = fusb302_get_src_cc_status(chip,
++					polarity == TYPEC_POLARITY_CC1 ?
++					TYPEC_POLARITY_CC2 : TYPEC_POLARITY_CC1,
++					&other);
++	if (ret >= 0)
++		ret = fusb302_get_src_cc_status(chip, polarity, &active);
++
++	/* Go back to the normal setup, also after an error */
++	err = fusb302_set_cc_polarity_and_pull(chip, polarity, true, false);
++	if (err >= 0)
++		err = fusb302_i2c_write(chip, FUSB_REG_MEASURE,
++					rd_mda_value[chip->src_current_status]);
++	if (ret < 0)
++		return ret;
++	if (err < 0)
++		return err;
++
++	/* A sink in another orientation is a new one, toggling will find it */
++	if (active != TYPEC_CC_RD)
++		return 0;
++
++	chip->cc1 = polarity == TYPEC_POLARITY_CC1 ? active : other;
++	chip->cc2 = polarity == TYPEC_POLARITY_CC1 ? other : active;
++	fusb302_log(chip, "sink present, cc1=%s, cc2=%s",
++		    typec_cc_status_name[chip->cc1],
++		    typec_cc_status_name[chip->cc2]);
++	tcpm_cc_change(chip->tcpm_port);
++
++	return 0;
++}
++
+ static int fusb302_handle_togdone_src(struct fusb302_chip *chip,
+ 				      u8 togdone_result)
+ {
+-- 
+2.50.1
+

@@ -1,0 +1,60 @@
+From dd300a4f337353c41a3f57daa5c04437edc4f93f Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sat, 26 Dec 2026 03:37:33 +0000
+Subject: [PATCH 3/5] layer-shell-effects: Don't jump when a drag gets accepted
+
+Start to move from where the finger was when the drag got accepted, not from
+where it touched the screen. Reset the offset for every drag, also when a
+moving surface gets caught, as that skips the threshold.
+
+Based on upstream merge request 828 (phoc issue 374).
+---
+ src/layer-shell-effects.c | 18 +++++++++++++++++-
+ 1 file changed, 17 insertions(+), 1 deletion(-)
+
+diff --git a/src/layer-shell-effects.c b/src/layer-shell-effects.c
+index 10676fe..0bc9f7d 100644
+--- a/src/layer-shell-effects.c
++++ b/src/layer-shell-effects.c
+@@ -65,6 +65,9 @@ struct _PhocDraggableLayerSurface {
+   struct {
+     /* Margin at gesture start */
+     int      start_margin;
++    /* Gesture offset when the drag got accepted */
++    double   accept_off_x;
++    double   accept_off_y;
+     /* Threshold until drag is accepted */
+     int      pending_accept;
+     /* Threshold until drag is rejected */
+@@ -1379,6 +1382,10 @@ phoc_draggable_layer_surface_drag_start (PhocDraggableLayerSurface *drag_surface
+   bool is_handle = false;
+   int32_t start_margin;
+ 
++  /* Also needed when the surface gets caught below */
++  drag_surface->drag.accept_off_x = 0;
++  drag_surface->drag.accept_off_y = 0;
++
+   if (drag_surface->current.drag_mode == ZPHOC_DRAGGABLE_LAYER_SURFACE_V1_DRAG_MODE_NONE)
+     return PHOC_DRAGGABLE_SURFACE_STATE_REJECTED;
+ 
+@@ -1515,7 +1522,16 @@ phoc_draggable_layer_surface_drag_update (PhocDraggableLayerSurface *drag_surfac
+     return drag_surface->state;
+   }
+ 
+-  accept_drag (drag_surface, off_x, off_y);
++  /* Move from the position at which the drag got accepted. Otherwise the surface
++   * would jump by the threshold. */
++  if (drag_surface->state == PHOC_DRAGGABLE_SURFACE_STATE_PENDING) {
++    drag_surface->drag.accept_off_x = off_x;
++    drag_surface->drag.accept_off_y = off_y;
++  }
++
++  accept_drag (drag_surface,
++               off_x - drag_surface->drag.accept_off_x,
++               off_y - drag_surface->drag.accept_off_y);
+ 
+   return drag_surface->state;
+ }
+-- 
+2.50.1
+

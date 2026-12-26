@@ -1,0 +1,232 @@
+From 231f449572c686422b905a6f14b5722bd4308da8 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sat, 26 Dec 2026 03:36:28 +0000
+Subject: [PATCH 20/38] usb: typec: extcon: register the extcon before its
+ users and fix unbind
+
+The switch, mux and role switch are registered before the extcon is
+allocated. TCPM may call them at once, and the callback then works on a
+NULL extcon: the first cable state is lost.
+
+Other faults of the same file:
+
+ - probe never sets the driver data, so remove dereferences NULL;
+ - the property values are passed uninitialised when the orientation is
+   NONE, so the comparison against them is random;
+ - each callback drops the lock between storing its value and publishing
+   it, so two callbacks can publish in the wrong order;
+ - the whole struct typec_altmode, with its struct device, is copied only
+   to look at the SVID.
+
+Register the extcon first, publish under one lock section, keep the SVID
+only, and turn the messages for each change into debug ones.
+---
+ drivers/usb/typec/typec-extcon.c | 103 +++++++++++++------------------
+ 1 file changed, 43 insertions(+), 60 deletions(-)
+
+diff --git a/drivers/usb/typec/typec-extcon.c b/drivers/usb/typec/typec-extcon.c
+index 81fc4114b..c788cbb8e 100644
+--- a/drivers/usb/typec/typec-extcon.c
++++ b/drivers/usb/typec/typec-extcon.c
+@@ -5,7 +5,6 @@
+  * This driver bridges standard type-c interfaces to drivers that
+  * expect extcon interface.
+  */
+-#define DEBUG
+ 
+ #include <linux/delay.h>
+ #include <linux/kernel.h>
+@@ -38,9 +37,9 @@ struct typec_extcon {
+ 	/* cached state from typec controller */
+ 	enum usb_role role;
+ 	enum typec_orientation orientation;
+-	struct typec_altmode alt;
+ 	unsigned long mode;
+ 	bool has_alt;
++	u16 svid;
+ 	struct mutex lock;
+ };
+ 
+@@ -88,26 +87,25 @@ static void typec_extcon_set_cable(struct typec_extcon *tce, int id, bool on,
+ 	}
+ }
+ 
+-static int typec_extcon_sync_extcon(struct typec_extcon *tce)
++static void typec_extcon_sync_extcon(struct typec_extcon *tce)
+ {
+-	union extcon_property_value prop_ss, prop_or;
++	union extcon_property_value prop_ss = { .intval = 0 };
++	union extcon_property_value prop_or = { .intval = 0 };
+ 	bool has_dp = false;
+ 
+-        mutex_lock(&tce->lock);
++	lockdep_assert_held(&tce->lock);
+ 
+ 	/* connector is disconnected */
+ 	if (tce->orientation == TYPEC_ORIENTATION_NONE) {
+ 		typec_extcon_set_cable(tce, EXTCON_USB, false, prop_ss, prop_or);
+ 		typec_extcon_set_cable(tce, EXTCON_USB_HOST, false, prop_ss, prop_or);
+ 		typec_extcon_set_cable(tce, EXTCON_DISP_DP, false, prop_ss, prop_or);
+-
+-                goto out_unlock;
++		return;
+ 	}
+ 
+ 	prop_or.intval = tce->orientation == TYPEC_ORIENTATION_NORMAL ? 0 : 1;
+-	prop_ss.intval = 0;
+ 
+-	if (tce->has_alt && tce->alt.svid == USB_TYPEC_DP_SID) {
++	if (tce->has_alt && tce->svid == USB_TYPEC_DP_SID) {
+ 		switch (tce->mode) {
+ 		case TYPEC_STATE_SAFE:
+ 			break;
+@@ -133,10 +131,6 @@ static int typec_extcon_sync_extcon(struct typec_extcon *tce)
+ 			tce->role == USB_ROLE_HOST, prop_ss, prop_or);
+ 
+ 	typec_extcon_set_cable(tce, EXTCON_DISP_DP, has_dp, prop_ss, prop_or);
+-
+-out_unlock:
+-	mutex_unlock(&tce->lock);
+-	return 0;
+ }
+ 
+ static int typec_extcon_sw_set(struct typec_switch_dev *sw,
+@@ -148,9 +142,8 @@ static int typec_extcon_sw_set(struct typec_switch_dev *sw,
+ 
+         mutex_lock(&tce->lock);
+ 	tce->orientation = orientation;
+-        mutex_unlock(&tce->lock);
+-
+ 	typec_extcon_sync_extcon(tce);
++	mutex_unlock(&tce->lock);
+ 
+         return 0;
+ }
+@@ -170,21 +163,14 @@ static int typec_extcon_mux_set(struct typec_mux_dev *mux,
+ 	if (reset_on_mux && alt != NULL && tce->has_alt) {
+ 		tce->mode = state->mode;
+ 		tce->has_alt = false;
+-		mutex_unlock(&tce->lock);
+-
+ 		typec_extcon_sync_extcon(tce);
+-	} else {
+-		mutex_unlock(&tce->lock);
+ 	}
+ 
+-        mutex_lock(&tce->lock);
+ 	tce->mode = state->mode;
+ 	tce->has_alt = alt != NULL;
+-        if (alt)
+-		tce->alt = *alt;
+-	mutex_unlock(&tce->lock);
+-
++	tce->svid = alt ? alt->svid : 0;
+ 	typec_extcon_sync_extcon(tce);
++	mutex_unlock(&tce->lock);
+ 
+         return 0;
+ }
+@@ -198,9 +184,8 @@ static int typec_extcon_usb_set_role(struct usb_role_switch *sw,
+ 
+         mutex_lock(&tce->lock);
+ 	tce->role = role;
+-	mutex_unlock(&tce->lock);
+-
+ 	typec_extcon_sync_extcon(tce);
++	mutex_unlock(&tce->lock);
+ 
+         return 0;
+ }
+@@ -217,7 +202,7 @@ static int typec_extcon_notifier(struct notifier_block *nb,
+ 	bool usb_host = extcon_get_state(tce->extcon, EXTCON_USB_HOST);
+ 	bool dp = extcon_get_state(tce->extcon, EXTCON_DISP_DP);
+ 
+-	dev_info(tce->dev, "extcon changed sdp=%d cdp=%d dcp=%d usb=%d usb_host=%d dp=%d\n",
++	dev_dbg(tce->dev, "extcon changed sdp=%d cdp=%d dcp=%d usb=%d usb_host=%d dp=%d\n",
+ 		 sdp, cdp, dcp, usb, usb_host, dp);
+ 
+ 	return NOTIFY_OK;
+@@ -240,6 +225,36 @@ static int typec_extcon_probe(struct platform_device *pdev)
+ 	mutex_init(&tce->lock);
+ 	tce->mode = TYPEC_STATE_SAFE;
+ 
++	/*
++	 * The switch, mux and role switch callbacks report through the extcon,
++	 * and they can run as soon as they are registered.
++	 */
++	tce->extcon = devm_extcon_dev_allocate(dev, typec_extcon_cable);
++	if (IS_ERR(tce->extcon))
++		return PTR_ERR(tce->extcon);
++
++	ret = devm_extcon_dev_register(dev, tce->extcon);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to register extcon device\n");
++
++	extcon_set_property_capability(tce->extcon, EXTCON_USB,
++				       EXTCON_PROP_USB_SS);
++	extcon_set_property_capability(tce->extcon, EXTCON_USB,
++				       EXTCON_PROP_USB_TYPEC_POLARITY);
++	extcon_set_property_capability(tce->extcon, EXTCON_USB_HOST,
++				       EXTCON_PROP_USB_SS);
++	extcon_set_property_capability(tce->extcon, EXTCON_USB_HOST,
++				       EXTCON_PROP_USB_TYPEC_POLARITY);
++	extcon_set_property_capability(tce->extcon, EXTCON_DISP_DP,
++				       EXTCON_PROP_USB_SS);
++	extcon_set_property_capability(tce->extcon, EXTCON_DISP_DP,
++				       EXTCON_PROP_USB_TYPEC_POLARITY);
++
++	tce->extcon_nb.notifier_call = typec_extcon_notifier;
++	ret = devm_extcon_register_notifier_all(dev, tce->extcon, &tce->extcon_nb);
++	if (ret)
++		return dev_err_probe(dev, ret, "Failed to register extcon notifier\n");
++
+ 	sw_desc.drvdata = tce;
+ 	sw_desc.fwnode = dev->fwnode;
+ 	sw_desc.set = typec_extcon_sw_set;
+@@ -272,42 +287,10 @@ static int typec_extcon_probe(struct platform_device *pdev)
+ 		goto err_mux;
+ 	}
+ 
+-	tce->extcon = devm_extcon_dev_allocate(dev, typec_extcon_cable);
+-	if (IS_ERR(tce->extcon)) {
+-		ret = PTR_ERR(tce->extcon);
+-		goto err_role;
+-	}
+-
+-	ret = devm_extcon_dev_register(dev, tce->extcon);
+-	if (ret) {
+-		ret = dev_err_probe(dev, ret, "failed to register extcon device\n");
+-		goto err_role;
+-	}
+-
+-	extcon_set_property_capability(tce->extcon, EXTCON_USB,
+-				       EXTCON_PROP_USB_SS);
+-	extcon_set_property_capability(tce->extcon, EXTCON_USB,
+-				       EXTCON_PROP_USB_TYPEC_POLARITY);
+-	extcon_set_property_capability(tce->extcon, EXTCON_USB_HOST,
+-				       EXTCON_PROP_USB_SS);
+-	extcon_set_property_capability(tce->extcon, EXTCON_USB_HOST,
+-				       EXTCON_PROP_USB_TYPEC_POLARITY);
+-	extcon_set_property_capability(tce->extcon, EXTCON_DISP_DP,
+-				       EXTCON_PROP_USB_SS);
+-	extcon_set_property_capability(tce->extcon, EXTCON_DISP_DP,
+-				       EXTCON_PROP_USB_TYPEC_POLARITY);
+-
+-	tce->extcon_nb.notifier_call = typec_extcon_notifier;
+-	ret = devm_extcon_register_notifier_all(dev, tce->extcon, &tce->extcon_nb);
+-	if (ret) {
+-		dev_err_probe(dev, ret, "Failed to register extcon notifier\n");
+-		goto err_role;
+-	}
++	platform_set_drvdata(pdev, tce);
+ 
+ 	return 0;
+ 
+-err_role:
+-	usb_role_switch_unregister(tce->role_sw);
+ err_mux:
+ 	typec_mux_unregister(tce->mux);
+ err_sw:
+-- 
+2.50.1
+

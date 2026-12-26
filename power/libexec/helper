@@ -1,0 +1,333 @@
+#!/usr/bin/python3
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""ppp-power: the part that needs root.
+
+Battery saver limits, GPU load interval, volume key polling, heat. It learns the state of the screen from
+ppp-power-dark over a socket. When that program goes away, all that hangs on the screen is undone.
+Every old value is written to /run/ppp-power/saved.json before it is changed; "helper --restore" puts it back.
+"""
+import glob
+import json
+import os
+import signal
+import socket
+import struct
+import sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+from common import Config, Gio, GLib, after, call, get, log, path, read  # noqa: E402
+
+RUN = path("/run/ppp-power")
+SAVED = RUN + "/saved.json"
+DARK = RUN + "/dark"                            # for the sleep hook: the phone slept with a dark screen
+PPD = ("org.freedesktop.UPower.PowerProfiles", "/org/freedesktop/UPower/PowerProfiles",
+       "org.freedesktop.UPower.PowerProfiles")
+KEY_POWER = 116
+HOT, COOL, HEAT_STEP = 65000, 58000, 30
+
+
+def write(p, value):
+    try:
+        with open(p, "w") as f:
+            f.write(str(value))
+        return True
+    except OSError as e:
+        log(f"cannot write {value} to {p}: {e.strerror}")
+        return False
+
+
+# --- values that are put back
+
+class Saved:
+    """Old values of the files we change. Kept on disk, so that another process can put them back."""
+
+    def __init__(self):
+        try:
+            self.items = json.loads(read(SAVED) or "{}")
+        except ValueError:
+            self.items = {}
+
+    def store(self):
+        with open(SAVED + ".new", "w") as f:
+            json.dump(self.items, f)
+        os.replace(SAVED + ".new", SAVED)
+
+    def change(self, p, value, old, source=None):
+        """Write value; old is what restore() will write. source: see restore()."""
+        if p not in self.items:
+            self.items[p] = {"old": str(old), "asked": str(value), "ours": str(value), "source": source}
+            self.store()
+        if not write(p, value):
+            self.items.pop(p)
+            return self.store()
+        self.items[p]["ours"] = read(p)         # the driver may round, and heat may hold it lower
+        self.store()
+
+    def restore(self, p):
+        item = self.items.get(p)
+        if not item:
+            return
+        now, ok = read(p), True
+        if item["source"] is not None:
+            # charger input: after a change of charger, or if anybody else wrote, the value there is the right one
+            if now == item["ours"] and item["source"] == charge_source():
+                ok = write(p, item["old"])
+        elif p.endswith("max_freq") and now and int(now) > int(item["asked"]):
+            log(p, "was raised by somebody else, left alone")
+        elif now is not None:
+            ok = write(p, item["old"])
+        if ok:
+            del self.items[p]
+            self.store()
+
+    def restore_all(self):
+        for p in list(self.items):
+            self.restore(p)
+
+
+# --- battery saver
+
+def cooled(kind):
+    """True if a thermal limit is active: then the files show that limit and not the one that was set."""
+    for d in glob.glob(path("/sys/class/thermal/cooling_device*")):
+        if (read(d + "/type") or "").startswith(kind) and read(d + "/cur_state", "0") != "0":
+            return True
+    return False
+
+
+class PowerSaver:
+    def __init__(self, conf, saved):
+        self.saved = saved
+        big = path("/sys/devices/system/cpu/cpufreq/policy4")
+        gpu = path("/sys/class/devfreq/ff9a0000.gpu")
+        steps = [int(x) for x in (read(gpu + "/available_frequencies") or "").split()]
+        self.limits = (
+            (big + "/scaling_max_freq", conf.number("SAVER_CPU_KHZ", 408000, 10 ** 7),
+             int(read(big + "/cpuinfo_max_freq", "0")), "cpufreq-cpu4"),
+            (gpu + "/max_freq", conf.number("SAVER_GPU_HZ", 200000000, 10 ** 10),
+             max(steps, default=0), "devfreq-ff9a0000.gpu"))
+
+    def set(self, on):
+        for p, limit, top, cooler in self.limits:
+            if not on:
+                self.saved.restore(p)
+                continue
+            now = int(read(p, "0"))
+            if now < top and cooled(cooler):
+                now = top                       # what we see is the thermal limit, not a setting
+            if now > limit:
+                self.saved.change(p, limit, now)
+
+
+# --- volume keys
+
+def volume_keys():
+    """The input device of the polled keys, only if the power key is not on it."""
+    for d in glob.glob(path("/sys/class/input/input*")):
+        if read(d + "/name") != "adc-keys":
+            continue
+        words = (read(d + "/capabilities/key") or "").split()[::-1]
+        if not words or (len(words) > KEY_POWER // 64 and int(words[KEY_POWER // 64], 16) >> KEY_POWER % 64 & 1):
+            continue
+        if os.path.exists(d + "/inhibited"):
+            return d + "/inhibited"
+    return None
+
+
+# --- heat
+
+def charge_source():
+    """What the charger offers. A change means another charger, and that the driver has set a new limit."""
+    return " ".join(f"{read(d + '/online', '-')}/{read(d + '/current_max', '-')}"
+                    for d in sorted(glob.glob(path("/sys/class/power_supply/tcpm-source-psy-*"))))
+
+
+class Heat:
+    """Looks at the temperature every 30 s, only while the screen is on."""
+
+    def __init__(self, conf, saved, tell):
+        self.saved, self.tell = saved, tell
+        self.limit = path("/sys/class/power_supply/rk818-usb/input_current_limit")
+        self.most = conf.number("HEAT_INPUT_UA", 450000, 3000000)
+        self.temp = next((d + "/temp" for d in glob.glob(path("/sys/class/thermal/thermal_zone*"))
+                          if read(d + "/type") == "cpu-thermal"), None)
+        self.timer, self.count, self.hot = 0, 0, False
+
+    def run(self, on):
+        if on and not self.timer and self.temp:
+            self.timer = after(HEAT_STEP, self.look)
+        elif not on:
+            if self.timer:
+                GLib.source_remove(self.timer)
+            self.timer, self.count = 0, 0
+            self.end()
+
+    def end(self):
+        if self.hot:
+            self.tell("cool")
+        self.hot = False
+        self.saved.restore(self.limit)
+
+    def look(self):
+        self.timer = after(HEAT_STEP, self.look)
+        temp = int(read(self.temp, "0"))
+        self.count = self.count + 1 if temp >= HOT else 0
+        if self.hot and temp < COOL:
+            return self.end()
+        if self.count < 3 and not self.hot:     # three looks: hot for a minute
+            return
+        item = self.saved.items.get(self.limit)
+        if item and (read(self.limit) != item["ours"] or item["source"] != charge_source()):
+            self.saved.restore(self.limit)      # another charger: this only forgets the old value
+            item = None
+        charging = any(read(d + "/type") == "Battery" and read(d + "/status") == "Charging"
+                       for d in glob.glob(path("/sys/class/power_supply/*")))
+        now = int(read(self.limit, "0"))
+        if charging and not item and now > self.most:
+            self.saved.change(self.limit, self.most, now, charge_source())
+        if not self.hot:
+            self.hot = True
+            self.tell("hot-charging" if self.limit in self.saved.items else "hot")
+
+
+# --- the service
+
+class Service:
+    def __init__(self, conf, bus):
+        self.conf, self.bus = conf, bus
+        self.saved = Saved()
+        self.saved.restore_all()                # left by an earlier run
+        self.saver = PowerSaver(conf, self.saved)
+        self.heat = Heat(conf, self.saved, self.tell)
+        self.keys = volume_keys() if conf.on("VOLUME_KEYS") else None
+        self.poll = path("/sys/class/devfreq/ff9a0000.gpu/polling_interval")
+        self.clients = {}                       # socket -> last state
+
+    def apply(self):
+        states = set(self.clients.values())
+        lit, sound = "lit" in states, "dark-sound" in states
+        dark = bool(states - {None}) and not lit
+        if self.keys:                           # first of all: the keys work again
+            if dark and not sound:
+                self.saved.change(self.keys, 1, 0)
+            else:
+                self.saved.restore(self.keys)
+                if read(self.keys) != "0":
+                    write(self.keys, 0)
+        if self.conf.on("GPU_POLL"):
+            old = int(read(self.poll, "0"))
+            if not lit:
+                self.saved.restore(self.poll)
+            elif self.poll not in self.saved.items and old > self.conf.number("GPU_POLL_MS", 10, 1000):
+                self.saved.change(self.poll, self.conf.number("GPU_POLL_MS", 10, 1000), old)
+        if self.conf.on("HEAT"):
+            self.heat.run(lit)
+        if dark:
+            write(DARK, "")
+        elif os.path.exists(DARK):
+            os.unlink(DARK)
+
+    # clients
+
+    def has_seat(self, uid):
+        """Only somebody who sits at the phone may report its screen."""
+        if uid == 0:
+            return True
+        try:
+            sessions = call(self.bus, "org.freedesktop.login1", "/org/freedesktop/login1",
+                            "org.freedesktop.login1.Manager", "ListSessions")[0]
+            return any(s[1] == uid and s[3] for s in sessions)
+        except GLib.Error as e:
+            log("logind does not answer:", e.message)
+            return False
+
+    def accept(self, _fd, _cond, server):
+        client = server.accept()[0]
+        uid = struct.unpack("3i", client.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))[1]
+        if len(self.clients) >= 8 or not self.has_seat(uid):
+            log("refused a client of user", uid)
+            client.close()
+            return True
+        client.setblocking(False)
+        self.clients[client] = None
+        GLib.unix_fd_add_full(GLib.PRIORITY_DEFAULT, client.fileno(), GLib.IOCondition.IN | GLib.IOCondition.HUP,
+                              self.receive, client)
+        return True
+
+    def receive(self, _fd, _cond, client):
+        try:
+            data = client.recv(1024)
+        except BlockingIOError:
+            return True
+        except OSError:
+            data = b""
+        if not data:
+            del self.clients[client]
+            client.close()
+            self.apply()
+            return False
+        words = [w for w in data.decode(errors="replace").split() if w in ("lit", "dark", "dark-sound")]
+        if words:
+            self.clients[client] = words[-1]
+            self.apply()
+        return True
+
+    def tell(self, word):
+        for client in self.clients:
+            try:
+                client.send(word.encode() + b"\n")
+            except OSError:
+                pass
+
+    # power profile
+
+    def profile(self, *_args):
+        try:
+            name = get(self.bus, *PPD, "ActiveProfile")
+        except GLib.Error as e:
+            log("power profile unknown:", e.message)
+            name = None
+        self.saver.set(name == "power-saver")
+
+    def run(self):
+        loop = GLib.MainLoop()
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            GLib.unix_signal_add(GLib.PRIORITY_HIGH, sig, loop.quit)
+        if self.conf.on("SAVER"):
+            self.bus.signal_subscribe(PPD[0], "org.freedesktop.DBus.Properties", "PropertiesChanged", PPD[1],
+                                      PPD[2], 0, self.profile)
+            Gio.bus_watch_name_on_connection(self.bus, PPD[0], 0, self.profile, lambda *a: self.saver.set(False))
+        self.apply()
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_CLOEXEC)
+        name = RUN + "/sock"
+        if os.path.exists(name):
+            os.unlink(name)
+        server.bind(name)
+        os.chmod(name, 0o666)
+        server.listen(8)
+        GLib.unix_fd_add_full(GLib.PRIORITY_DEFAULT, server.fileno(), GLib.IOCondition.IN, self.accept, server)
+        try:
+            loop.run()
+        finally:
+            restore()
+
+
+def restore():
+    Saved().restore_all()
+    keys = volume_keys()
+    if keys and read(keys) != "0":              # whatever happened: the volume keys work
+        write(keys, 0)
+    if os.path.exists(DARK):
+        os.unlink(DARK)
+
+
+def main():
+    os.makedirs(RUN, exist_ok=True)
+    if sys.argv[1:] == ["--restore"]:
+        return restore()
+    Service(Config(), Gio.bus_get_sync(Gio.BusType.SYSTEM)).run()
+
+
+if __name__ == "__main__":
+    main()

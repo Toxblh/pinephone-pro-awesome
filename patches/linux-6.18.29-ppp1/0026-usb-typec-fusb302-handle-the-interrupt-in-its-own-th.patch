@@ -1,0 +1,181 @@
+From 95b4563a715ffcb53734ef963a97e25e62855fa6 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sat, 26 Dec 2026 04:11:30 +0000
+Subject: [PATCH 26/38] usb: typec: fusb302: handle the interrupt in its own
+ thread
+
+The interrupt thread only disables the interrupt and queues a work on
+system_wq. The work runs with normal priority and waits for a free CPU
+behind everything else, though a PD message has to be answered within
+15 ms. The thread that is there already has real time priority: do the job
+in it.
+
+Only while the device is suspended the thread still has to put the
+interrupt off until resume. Two events are lost there today:
+
+ - a plug between the suspend of the device and the moment when the core
+   arms the wakeup interrupts disables the interrupt, so the system goes to
+   sleep and the cable does not wake it. Stop the suspend in this case;
+ - the delayed Rp check can run when the bus is suspended already, fail and
+   never come back. Cancel it and run it on resume.
+---
+ drivers/usb/typec/tcpm/fusb302.c | 78 +++++++++++++++++++-------------
+ 1 file changed, 46 insertions(+), 32 deletions(-)
+
+diff --git a/drivers/usb/typec/tcpm/fusb302.c b/drivers/usb/typec/tcpm/fusb302.c
+index 8dcd72f77..f2c4b3028 100644
+--- a/drivers/usb/typec/tcpm/fusb302.c
++++ b/drivers/usb/typec/tcpm/fusb302.c
+@@ -23,6 +23,7 @@
+ #include <linux/seq_file.h>
+ #include <linux/slab.h>
+ #include <linux/spinlock.h>
++#include <linux/suspend.h>
+ #include <linux/string.h>
+ #include <linux/string_choices.h>
+ #include <linux/types.h>
+@@ -80,9 +81,9 @@ struct fusb302_chip {
+ 	struct regulator *vbus;
+ 
+ 	spinlock_t irq_lock;
+-	struct work_struct irq_work;
+ 	bool irq_suspended;
+ 	bool irq_while_suspended;
++	bool bc_lvl_while_suspended;
+ 	struct gpio_desc *gpio_int_n;
+ 	int gpio_int_n_irq;
+ 	struct extcon_dev *extcon;
+@@ -1636,28 +1637,8 @@ static int fusb302_pd_drain_rx_fifo(struct fusb302_chip *chip, u8 status1)
+ 	return 0;
+ }
+ 
+-static irqreturn_t fusb302_irq_intn(int irq, void *dev_id)
++static void fusb302_handle_irq(struct fusb302_chip *chip)
+ {
+-	struct fusb302_chip *chip = dev_id;
+-	unsigned long flags;
+-
+-	/* Disable our level triggered IRQ until our irq_work has cleared it */
+-	disable_irq_nosync(chip->gpio_int_n_irq);
+-
+-	spin_lock_irqsave(&chip->irq_lock, flags);
+-	if (chip->irq_suspended)
+-		chip->irq_while_suspended = true;
+-	else
+-		schedule_work(&chip->irq_work);
+-	spin_unlock_irqrestore(&chip->irq_lock, flags);
+-
+-	return IRQ_HANDLED;
+-}
+-
+-static void fusb302_irq_work(struct work_struct *work)
+-{
+-	struct fusb302_chip *chip = container_of(work, struct fusb302_chip,
+-						 irq_work);
+ 	int ret = 0;
+ 	u8 interrupt;
+ 	u8 interrupta;
+@@ -1679,8 +1660,11 @@ static void fusb302_irq_work(struct work_struct *work)
+ 
+ 	/* INTERRUPTA, INTERRUPTB, STATUS0, STATUS1 and INTERRUPT in one go */
+ 	ret = fusb302_i2c_block_read(chip, FUSB_REG_INTERRUPTA, sizeof(regs), regs);
+-	if (ret < 0)
++	if (ret < 0) {
++		/* The level interrupt comes again at once, do not spin */
++		usleep_range(5000, 10000);
+ 		goto done;
++	}
+ 	interrupta = regs[0];
+ 	interruptb = regs[FUSB_REG_INTERRUPTB - FUSB_REG_INTERRUPTA];
+ 	status0 = regs[FUSB_REG_STATUS0 - FUSB_REG_INTERRUPTA];
+@@ -1803,7 +1787,32 @@ static void fusb302_irq_work(struct work_struct *work)
+ 	}
+ done:
+ 	mutex_unlock(&chip->lock);
+-	enable_irq(chip->gpio_int_n_irq);
++}
++
++static irqreturn_t fusb302_irq_intn(int irq, void *dev_id)
++{
++	struct fusb302_chip *chip = dev_id;
++	unsigned long flags;
++	bool suspended;
++
++	spin_lock_irqsave(&chip->irq_lock, flags);
++	suspended = chip->irq_suspended;
++	if (suspended) {
++		/*
++		 * The bus may be off, so the level triggered interrupt cannot
++		 * be cleared now. Resume enables it again. As it is no wakeup
++		 * source while it is disabled, stop a suspend that is going on.
++		 */
++		disable_irq_nosync(irq);
++		chip->irq_while_suspended = true;
++		pm_system_wakeup();
++	}
++	spin_unlock_irqrestore(&chip->irq_lock, flags);
++
++	if (!suspended)
++		fusb302_handle_irq(chip);
++
++	return IRQ_HANDLED;
+ }
+ 
+ static int init_gpio(struct fusb302_chip *chip)
+@@ -1901,7 +1910,6 @@ static int fusb302_probe(struct i2c_client *client)
+ 		return -ENOMEM;
+ 
+ 	spin_lock_init(&chip->irq_lock);
+-	INIT_WORK(&chip->irq_work, fusb302_irq_work);
+ 	INIT_DELAYED_WORK(&chip->bc_lvl_handler, fusb302_bc_lvl_handler_work);
+ 	init_tcpc_dev(&chip->tcpc_dev);
+ 	fusb302_debugfs_init(chip);
+@@ -1956,7 +1964,6 @@ static void fusb302_remove(struct i2c_client *client)
+ 
+ 	disable_irq_wake(chip->gpio_int_n_irq);
+ 	free_irq(chip->gpio_int_n_irq, chip);
+-	cancel_work_sync(&chip->irq_work);
+ 	cancel_delayed_work_sync(&chip->bc_lvl_handler);
+ 	tcpm_unregister_port(chip->tcpm_port);
+ 	fwnode_handle_put(chip->tcpc_dev.fwnode);
+@@ -1973,8 +1980,9 @@ static int fusb302_pm_suspend(struct device *dev)
+ 	chip->irq_suspended = true;
+ 	spin_unlock_irqrestore(&chip->irq_lock, flags);
+ 
+-	/* Make sure any pending irq_work is finished before the bus suspends */
+-	flush_work(&chip->irq_work);
++	/* Make sure the handlers are finished before the bus suspends */
++	synchronize_irq(chip->gpio_int_n_irq);
++	chip->bc_lvl_while_suspended = cancel_delayed_work_sync(&chip->bc_lvl_handler);
+ 	return 0;
+ }
+ 
+@@ -1982,15 +1990,21 @@ static int fusb302_pm_resume(struct device *dev)
+ {
+ 	struct fusb302_chip *chip = dev->driver_data;
+ 	unsigned long flags;
++	bool pending;
+ 
+ 	spin_lock_irqsave(&chip->irq_lock, flags);
+-	if (chip->irq_while_suspended) {
+-		schedule_work(&chip->irq_work);
+-		chip->irq_while_suspended = false;
+-	}
++	pending = chip->irq_while_suspended;
++	chip->irq_while_suspended = false;
+ 	chip->irq_suspended = false;
+ 	spin_unlock_irqrestore(&chip->irq_lock, flags);
+ 
++	if (chip->bc_lvl_while_suspended)
++		mod_delayed_work(chip->wq, &chip->bc_lvl_handler, 0);
++
++	/* INT_N is still low, so the handler runs right now */
++	if (pending)
++		enable_irq(chip->gpio_int_n_irq);
++
+ 	return 0;
+ }
+ 
+-- 
+2.50.1
+

@@ -1,0 +1,48 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# System sleep hook: let the clock wake the phone for messages, and remember that it was the clock.
+# The flag /run/ppp-doze/quiet keeps the screen dark; phosh and gsd-power need patches to look at it.
+# Going back to sleep is the work of ppp-power-dark, with all its checks.
+R=${PPP_ROOT:-}
+D=$R/run/ppp-doze
+conf() { sed -n "s/^$1=//p" "$R/etc/ppp-power.conf" 2>/dev/null | tail -n 1 | sed 's/#.*//; s/["'\'']//g; s/[[:space:]]*$//'; }
+waked() { busctl call --timeout=5 de.seath.Waked /de/seath/Waked/Alarm de.seath.Waked "$@" >/dev/null 2>&1; }
+# presses of the power key and calls from the modem, counted by the kernel
+keys() {
+  for w in "$R"/sys/class/wakeup/*; do
+    case $(cat "$w/name" 2>/dev/null) in gpio-key*) cat "$w/event_count";; esac
+  done
+}
+forget() { [ ! -e "$D/next" ] || waked Remove s ppp-doze; rm -f "$D/next" "$D/keys"; }
+
+case $1 in
+pre)
+  rm -f "$D/quiet"
+  # all of these must hold, or this is an ordinary sleep
+  if [ "$(conf DOZE)" != on ] || [ ! -e "$R/opt/phosh-feel/quiet-wake" ] || [ ! -e "$R/run/ppp-power/dark" ]; then
+    forget; exit 0
+  fi
+  low=$(conf DOZE_MIN_BATTERY); charge=
+  for b in "$R"/sys/class/power_supply/*; do
+    [ "$(cat "$b/type" 2>/dev/null)" = Battery ] && charge=$(cat "$b/capacity")
+  done
+  if [ "${charge:-0}" -lt "${low:-20}" ]; then forget; exit 0; fi
+  mkdir -p "$D"
+  n=$(cat "$D/n" 2>/dev/null || echo 0); i=0; m=60
+  for x in $(conf DOZE_MINUTES); do m=$x; [ "$i" -lt "$n" ] || break; i=$((i + 1)); done
+  case $m in ''|*[!0-9]*) m=60;; esac
+  [ "$m" -ge 5 ] || m=5
+  t=$(($(date +%s) + m * 60))
+  if waked Update st ppp-doze "$t"; then echo "$t" > "$D/next"; keys > "$D/keys"; else rm -f "$D/next"; fi ;;
+post)
+  [ -e "$D/next" ] || exit 0
+  now=$(date +%s); t=$(cat "$D/next")
+  if [ "$now" -ge $((t - 2)) ] && [ "$now" -le $((t + 10)) ] && [ "$(keys)" = "$(cat "$D/keys")" ]; then
+    echo $(($(cat "$D/n" 2>/dev/null || echo 0) + 1)) > "$D/n"
+    : > "$D/quiet"
+  else
+    rm -f "$D/n"; forget
+  fi ;;
+off) forget; rm -rf "$D" ;;               # from install.sh
+esac
+exit 0

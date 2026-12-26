@@ -1,0 +1,323 @@
+From a5e39b50323f27b846f42189c3aac0146000e65c Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sat, 26 Dec 2026 03:43:14 +0000
+Subject: [PATCH 15/38] power: supply: rk818: Support
+ charge_control_end_threshold
+
+A battery that rests at 80 % on a desk lives longer than one that is kept
+full. Add the standard property. It takes 70 to 100 %, the default of 100
+changes nothing, and charging goes on when the level is 5 % lower.
+
+Neither of the obvious ways to stop works here. The charger must not be
+disabled, because it also feeds the system, and with a small input current
+the phone would run from the battery, down 5 % and up again all day. Lower
+the end voltage instead, to the voltage of a resting cell at the wanted
+level. The charger then finishes as with a full cell, and the cable feeds
+the phone. This does not work under about 70 %, as 4.05 V is the lowest
+setting.
+
+No one looks at the level during suspend, so set the lower voltage there
+as well. The charge can then end some percent early, but not late.
+
+The gauge takes a finished charge for 100 %, so hide this from it while a
+threshold is set. It also means that the gauge does not learn the full
+capacity in this time.
+---
+ drivers/power/supply/rk818_battery.c |  10 ++
+ drivers/power/supply/rk818_battery.h |   3 +
+ drivers/power/supply/rk818_charger.c | 151 ++++++++++++++++++++++++++-
+ 3 files changed, 163 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/power/supply/rk818_battery.c b/drivers/power/supply/rk818_battery.c
+index e57837573..1595d8fd4 100644
+--- a/drivers/power/supply/rk818_battery.c
++++ b/drivers/power/supply/rk818_battery.c
+@@ -374,6 +374,7 @@ struct rk818_battery {
+ 	u32				temp_jumps;
+ 	u32				temp_skip;
+ 	u32				empty_readings;
++	bool				early_end;
+ 	u32				monitor_ms;
+ 	u32				pwroff_min;
+ 	u32				adc_calib_cnt;
+@@ -1254,6 +1255,9 @@ static u8 rk818_bat_get_chrg_status(struct rk818_battery *di)
+ 		break;
+ 	case CHARGE_FINISH:
+ 		DBG("CHARGE FINISH...\n");
++		/* the gauge takes this for 100 % */
++		if (READ_ONCE(di->early_end))
++			status = CC_OR_CV;
+ 		break;
+ 	case USB_OVER_VOL:
+ 		BAT_INFO("USB OVER VOL...\n");
+@@ -3024,6 +3028,12 @@ static void rk818_bat_check_empty(struct rk818_battery *di)
+ 	di->dsoc = 0;
+ }
+ 
++void rk818_battery_set_early_end(struct rk818_battery *di, bool early_end)
++{
++	WRITE_ONCE(di->early_end, early_end);
++}
++EXPORT_SYMBOL_GPL(rk818_battery_set_early_end);
++
+ static BLOCKING_NOTIFIER_HEAD(rk818_battery_notifier);
+ 
+ int rk818_battery_register_notifier(struct notifier_block *nb)
+diff --git a/drivers/power/supply/rk818_battery.h b/drivers/power/supply/rk818_battery.h
+index 4493b5e7a..488dc12af 100644
+--- a/drivers/power/supply/rk818_battery.h
++++ b/drivers/power/supply/rk818_battery.h
+@@ -11,6 +11,9 @@ int rk818_battery_get_property(struct rk818_battery *di,
+ 			       union power_supply_propval *val);
+ struct rk818_battery* rk818_battery_get(void);
+ 
++/* The charger ends the charge early: "finished" does not mean a full cell. */
++void rk818_battery_set_early_end(struct rk818_battery *di, bool early_end);
++
+ /* Called in process context each time the gauge has updated its values. */
+ int rk818_battery_register_notifier(struct notifier_block *nb);
+ int rk818_battery_unregister_notifier(struct notifier_block *nb);
+diff --git a/drivers/power/supply/rk818_charger.c b/drivers/power/supply/rk818_charger.c
+index 4ff4149ac..5ab846666 100644
+--- a/drivers/power/supply/rk818_charger.c
++++ b/drivers/power/supply/rk818_charger.c
+@@ -69,6 +69,10 @@ struct rk818_charger {
+ 	struct mutex lock;
+ 	int input_current;	/* what the source or user space allows, uA */
+ 	int temp_zone;
++	int charge_voltage;	/* what user space allows, uV */
++	int end_threshold;	/* %, 100 = charge until full */
++	bool holding;		/* the threshold has been reached */
++	bool suspended;
+ };
+ 
+ /*
+@@ -398,11 +402,37 @@ static int rk818_charger_get_current_max(struct rk818_charger *cg, int *val)
+ 	return 0;
+ }
+ 
+-static int rk818_charger_set_voltage_max(struct rk818_charger *cg, int val)
++/*
++ * To stop at a level, lower the end voltage to the voltage of a resting cell
++ * at this level or less. The charger then ends the charge as usual and goes on
++ * to feed the system from the cable, so the battery just rests. It would be
++ * restarted by the hardware only 0.15 V lower.
++ */
++#define RK818_END_THRESHOLD_MIN		70
++#define RK818_END_THRESHOLD_HYSTERESIS	5
++
++static int rk818_charger_hold_voltage(struct rk818_charger *cg)
+ {
++	if (cg->end_threshold >= 95)
++		return 4200000;
++	if (cg->end_threshold >= 90)
++		return 4150000;
++	if (cg->end_threshold >= 85)
++		return 4100000;
++	return 4050000;
++}
++
++/* call with cg->lock held */
++static int rk818_charger_apply_voltage(struct rk818_charger *cg)
++{
++	int val = cg->charge_voltage;
+ 	unsigned reg;
+ 	int ret;
+ 
++	/* nobody watches the level in suspend, so stop early there */
++	if (cg->holding || (cg->suspended && cg->end_threshold < 100))
++		val = min(val, rk818_charger_hold_voltage(cg));
++
+ 	if (val < 4050000)
+ 		reg = 0;
+ 	else if (val < 4350000)
+@@ -420,6 +450,83 @@ static int rk818_charger_set_voltage_max(struct rk818_charger *cg, int val)
+ 	return ret;
+ }
+ 
++static int rk818_charger_set_voltage_max(struct rk818_charger *cg, int val)
++{
++	guard(mutex)(&cg->lock);
++
++	cg->charge_voltage = val;
++
++	return rk818_charger_apply_voltage(cg);
++}
++
++/* call with cg->lock held */
++static int rk818_charger_update_threshold(struct rk818_charger *cg,
++					  bool changed)
++{
++	struct rk818_battery *di = rk818_battery_get();
++	union power_supply_propval capacity;
++	bool holding = cg->holding;
++	int resume_at;
++	unsigned int reg;
++	int ret;
++
++	if (!di)
++		return 0;
++
++	ret = rk818_battery_get_property(di, POWER_SUPPLY_PROP_CAPACITY,
++					 &capacity);
++	if (ret)
++		return ret;
++
++	/* charge at once up to a new threshold */
++	resume_at = cg->end_threshold -
++		    (changed ? 1 : RK818_END_THRESHOLD_HYSTERESIS);
++
++	if (cg->end_threshold >= 100)
++		holding = false;
++	else if (capacity.intval >= cg->end_threshold)
++		holding = true;
++	else if (capacity.intval <= resume_at)
++		holding = false;
++
++	if (cg->end_threshold < 100)
++		rk818_battery_set_early_end(di, true);
++
++	if (holding != cg->holding || changed) {
++		cg->holding = holding;
++		ret = rk818_charger_apply_voltage(cg);
++		if (ret)
++			return ret;
++	}
++
++	/*
++	 * After the threshold is gone the status is still "finished" until the
++	 * hardware starts the next charge. It says nothing about a full cell.
++	 */
++	if (cg->end_threshold >= 100) {
++		ret = regmap_read(cg->regmap, RK818_SUP_STS_REG, &reg);
++		if (ret)
++			return ret;
++
++		if ((reg & RK818_CHG_STS_MASK) != RK818_CHG_STS_TERMINATED)
++			rk818_battery_set_early_end(di, false);
++	}
++
++	return 0;
++}
++
++static int rk818_charger_set_end_threshold(struct rk818_charger *cg, int val)
++{
++	if (val < RK818_END_THRESHOLD_MIN || val > 100)
++		return -EINVAL;
++
++	guard(mutex)(&cg->lock);
++
++	cg->end_threshold = val;
++
++	return rk818_charger_update_threshold(cg, true);
++}
++
+ static int rk818_charger_get_voltage_max(struct rk818_charger *cg, int *val)
+ {
+ 	unsigned reg;
+@@ -449,6 +556,18 @@ static int rk818_charger_get_property(struct power_supply *psy,
+ 	unsigned reg;
+ 	int ret;
+ 
++	if (psp == POWER_SUPPLY_PROP_STATUS && READ_ONCE(cg->holding)) {
++		ret = regmap_read(cg->regmap, RK818_SUP_STS_REG, &reg);
++		if (ret)
++			return ret;
++
++		/* the current is around zero now, its sign means nothing */
++		if (reg & RK818_SUP_STS_USB_EXS) {
++			val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
++			return 0;
++		}
++	}
++
+ 	switch (psp) {
+ 		case POWER_SUPPLY_PROP_CURRENT_NOW:
+ 		case POWER_SUPPLY_PROP_VOLTAGE_NOW:
+@@ -580,6 +699,10 @@ static int rk818_charger_get_property(struct power_supply *psy,
+ 		val->intval = 3000000;
+ 		break;
+ 
++	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
++		val->intval = cg->end_threshold;
++		break;
++
+ 	case POWER_SUPPLY_PROP_ENERGY_FULL_DESIGN:
+ 		val->intval = 11400000;
+ 		return 0;
+@@ -621,6 +744,9 @@ static int rk818_charger_set_property(struct power_supply *psy,
+ 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
+                 return rk818_charger_set_current_max(cg, val->intval);
+ 
++	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
++		return rk818_charger_set_end_threshold(cg, val->intval);
++
+ 	default:
+ 		return -EINVAL;
+ 	}
+@@ -633,6 +759,7 @@ static int rk818_charger_prop_writeable(struct power_supply *psy,
+ 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
+ 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE:
+ 	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
++	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
+ 		return 1;
+ 
+ 	default:
+@@ -651,6 +778,7 @@ static enum power_supply_property rk818_charger_props[] = {
+ 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE,
+ 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX,
+ 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_VOLTAGE_MAX,
++	POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD,
+ 	POWER_SUPPLY_PROP_PRECHARGE_CURRENT,
+ 	POWER_SUPPLY_PROP_ENERGY_FULL_DESIGN,
+ 	POWER_SUPPLY_PROP_ENERGY_EMPTY_DESIGN,
+@@ -744,6 +872,9 @@ static int rk818_charger_gauge_updated(struct notifier_block *nb,
+ 
+ 	rk818_charger_update_temp(cg);
+ 
++	scoped_guard(mutex, &cg->lock)
++		rk818_charger_update_threshold(cg, false);
++
+ 	if (rk818_charger_get_property(cg->charger_psy,
+ 				       POWER_SUPPLY_PROP_CAPACITY, &capacity) ||
+ 	    rk818_charger_get_property(cg->charger_psy,
+@@ -791,6 +922,8 @@ static int rk818_charger_probe(struct platform_device *pdev)
+ 
+ 	/* until the source is known, the limit from the PMIC core is right */
+ 	cg->temp_zone = RK818_TEMP_NORMAL;
++	cg->charge_voltage = 4300000;
++	cg->end_threshold = 100;
+ 	ret = rk818_usb_get_input_current_max(cg, &cg->input_current);
+ 	if (ret)
+ 		return ret;
+@@ -855,11 +988,27 @@ static void rk818_charger_shutdown(struct platform_device *pdev)
+ static int rk818_charger_suspend(struct platform_device *pdev,
+ 				 pm_message_t state)
+ {
++	struct rk818_charger *cg = platform_get_drvdata(pdev);
++
++	guard(mutex)(&cg->lock);
++
++	cg->suspended = true;
++	if (cg->end_threshold < 100)
++		rk818_charger_apply_voltage(cg);
++
+ 	return 0;
+ }
+ 
+ static int rk818_charger_resume(struct platform_device *pdev)
+ {
++	struct rk818_charger *cg = platform_get_drvdata(pdev);
++
++	guard(mutex)(&cg->lock);
++
++	cg->suspended = false;
++	if (cg->end_threshold < 100)
++		rk818_charger_apply_voltage(cg);
++
+ 	return 0;
+ }
+ 
+-- 
+2.50.1
+

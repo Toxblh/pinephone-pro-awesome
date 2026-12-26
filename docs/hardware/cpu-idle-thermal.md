@@ -112,7 +112,7 @@ The cores sleep, but the wires between them, the memory and the devices keep run
 - Our device tree and mainline's ask for 600 MHz [M][C]. Rockchip's `rk3399-vop-clk-set.dtsi` asks for 300 MHz in 4.4 and 600 MHz in 4.19 [C].
 - **Trap:** these requests go to the clock `ACLK_CCI`, a plain gate without `CLK_SET_RATE_PARENT` in ALT, mainline and both Rockchip trees. The clock core then keeps the old rate and reports no error [C, `clk_calc_new_rates()`]. So a new number in the device tree alone changes nothing [I].
 - `aclk_cci_pre` is on the list of critical clocks, so Linux never stops it [C]. The CCI-500 can gate its own clock when idle (`PMU_CCI500_CON`, bits 6 and 7) [D], but TF-A sets this only on the way into system suspend and takes it back on waking [C].
-- What all this costs in watts is not known [?]. It is part of the power without an owner, see [README.md](README.md).
+- Measured on 26 December 2026: kernel ppp1, which switches off the display domain, the GPU clock and more, draws about 0.1 W less with the screen dark (1.64 against 1.74 W) [M], see `patches/linux-6.18.29-ppp1`. The cost of each clock alone is not known [?]. It is part of the power without an owner, see [README.md](README.md).
 
 ## Driver
 

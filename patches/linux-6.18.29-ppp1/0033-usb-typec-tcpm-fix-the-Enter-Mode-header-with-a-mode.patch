@@ -1,0 +1,41 @@
+From ea17eea8a5bbce439381251e56e9cfe5c76cb330 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sat, 26 Dec 2026 04:11:38 +0000
+Subject: [PATCH 33/38] usb: typec: tcpm: fix the Enter Mode header with a mode
+ VDO
+
+The second argument of VDO() is the one bit "structured VDM" field, not a
+number of objects. With a mode specific VDO the value 2 shifts into the
+lowest bit of the SVID and leaves the message marked as unstructured, so
+the partner cannot understand the command.
+
+The DisplayPort driver passes no VDO and is not affected.
+---
+ drivers/usb/typec/tcpm/tcpm.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/usb/typec/tcpm/tcpm.c b/drivers/usb/typec/tcpm/tcpm.c
+index fa79896cb..4d14d565f 100644
+--- a/drivers/usb/typec/tcpm/tcpm.c
++++ b/drivers/usb/typec/tcpm/tcpm.c
+@@ -2903,7 +2903,7 @@ static int tcpm_altmode_enter(struct typec_altmode *altmode, u32 *vdo)
+ 	if (svdm_version < 0)
+ 		return svdm_version;
+ 
+-	header = VDO(altmode->svid, vdo ? 2 : 1, svdm_version, CMD_ENTER_MODE);
++	header = VDO(altmode->svid, 1, svdm_version, CMD_ENTER_MODE);
+ 	header |= VDO_OPOS(altmode->mode);
+ 
+ 	return tcpm_queue_vdm_unlocked(port, header, vdo, vdo ? 1 : 0, TCPC_TX_SOP);
+@@ -2951,7 +2951,7 @@ static int tcpm_cable_altmode_enter(struct typec_altmode *altmode, enum typec_pl
+ 	if (svdm_version < 0)
+ 		return svdm_version;
+ 
+-	header = VDO(altmode->svid, vdo ? 2 : 1, svdm_version, CMD_ENTER_MODE);
++	header = VDO(altmode->svid, 1, svdm_version, CMD_ENTER_MODE);
+ 	header |= VDO_OPOS(altmode->mode);
+ 
+ 	return tcpm_queue_vdm_unlocked(port, header, vdo, vdo ? 1 : 0, TCPC_TX_SOP_PRIME);
+-- 
+2.50.1
+

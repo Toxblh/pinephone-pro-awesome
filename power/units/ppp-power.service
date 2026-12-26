@@ -1,0 +1,23 @@
+[Unit]
+Description=Power settings that follow the screen, the power profile and the heat
+After=power-profiles-daemon.service
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/libexec/ppp-power/helper
+# also after a crash
+ExecStopPost=/usr/libexec/ppp-power/helper --restore
+Restart=on-failure
+RestartSec=2
+RuntimeDirectory=ppp-power
+RuntimeDirectoryPreserve=restart
+Nice=5
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=
+
+[Install]
+WantedBy=multi-user.target

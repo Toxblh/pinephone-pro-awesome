@@ -1,0 +1,21 @@
+{
+  "name" : "custom",
+  "parent-name" : "default",
+  "profiles" : [
+    {
+      "name" : "quiet",
+      "feedbacks" : [
+        {
+          "event-name" : "button-pressed",
+          "type"       : "VibraRumble",
+          "duration"   : 22
+        },
+        {
+          "event-name" : "key-pressed",
+          "type"       : "VibraRumble",
+          "duration"   : 22
+        }
+      ]
+    }
+  ]
+}

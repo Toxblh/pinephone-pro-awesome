@@ -1,0 +1,48 @@
+From faf52437dfb8e8e779cce7914c986b22c6849f37 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sat, 26 Dec 2026 03:35:56 +0000
+Subject: [PATCH 02/38] phy: rockchip-dphy-rx0: Enable runtime PM
+
+The RX0 D-PHY is described as a part of the VIO power domain, but its
+driver never enables runtime PM. genpd has to assume that such a device
+is always in use. So VIO stays on for as long as the driver is bound,
+even with the display and the cameras off.
+
+Enable runtime PM before the PHY is created. The PHY core then keeps the
+PHY device, and this device as its parent, resumed around init() and
+exit() and from power_on() to power_off(). Nothing has to be restored
+after the domain was off: power_on() does the whole set-up of the PHY.
+---
+ drivers/phy/rockchip/phy-rockchip-dphy-rx0.c | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/drivers/phy/rockchip/phy-rockchip-dphy-rx0.c b/drivers/phy/rockchip/phy-rockchip-dphy-rx0.c
+index e6a768bbb..9fbe86ef1 100644
+--- a/drivers/phy/rockchip/phy-rockchip-dphy-rx0.c
++++ b/drivers/phy/rockchip/phy-rockchip-dphy-rx0.c
+@@ -24,6 +24,7 @@
+ #include <linux/phy/phy.h>
+ #include <linux/phy/phy-mipi-dphy.h>
+ #include <linux/platform_device.h>
++#include <linux/pm_runtime.h>
+ #include <linux/regmap.h>
+ 
+ #define RK3399_GRF_SOC_CON9		0x6224
+@@ -357,6 +358,14 @@ static int rk_dphy_probe(struct platform_device *pdev)
+ 	if (ret)
+ 		return ret;
+ 
++	/*
++	 * Has to come first: the PHY core then holds a runtime PM reference on
++	 * this device whenever it calls into the driver or the PHY is on.
++	 */
++	ret = devm_pm_runtime_enable(dev);
++	if (ret)
++		return ret;
++
+ 	phy = devm_phy_create(dev, np, &rk_dphy_ops);
+ 	if (IS_ERR(phy)) {
+ 		dev_err(dev, "failed to create phy\n");
+-- 
+2.50.1
+

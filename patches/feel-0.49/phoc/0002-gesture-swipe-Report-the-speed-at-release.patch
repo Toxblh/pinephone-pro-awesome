@@ -1,0 +1,80 @@
+From 1ee997e540d7a1d0eb9e4348eeb7ced4ec2d71ca Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sat, 26 Dec 2026 03:37:33 +0000
+Subject: [PATCH 2/5] gesture-swipe: Report the speed at release
+
+The backlog was only cleared when an event within the time span was found and
+the last older event counted with its full age. So a finger that rested before
+it got lifted was still reported as moving and one that rested before a flick
+as slow. Look at the last 80 ms only, assuming that a finger that sends no
+events doesn't move.
+---
+ src/gesture-swipe.c | 19 +++++++++++--------
+ 1 file changed, 11 insertions(+), 8 deletions(-)
+
+diff --git a/src/gesture-swipe.c b/src/gesture-swipe.c
+index a0337b3..c8388d5 100644
+--- a/src/gesture-swipe.c
++++ b/src/gesture-swipe.c
+@@ -18,7 +18,8 @@
+ #include "gesture-swipe.h"
+ #include "phoc-marshalers.h"
+ 
+-#define CAPTURE_THRESHOLD_MS 150
++/* Only the last part of the movement tells how fast the finger was when it got lifted */
++#define CAPTURE_THRESHOLD_MS 80
+ 
+ /**
+  * PhocGestureSwipe:
+@@ -97,7 +98,7 @@ phoc_gesture_swipe_clear_backlog (PhocGestureSwipe *gesture,
+                                   guint32           evtime)
+ {
+   PhocGestureSwipePrivate *priv;
+-  int i, length = 0;
++  int i, length;
+ 
+   priv = phoc_gesture_swipe_get_instance_private (gesture);
+ 
+@@ -105,11 +106,11 @@ phoc_gesture_swipe_clear_backlog (PhocGestureSwipe *gesture,
+     EventData *data;
+ 
+     data = &g_array_index (priv->events, EventData, i);
+-    if (data->evtime >= evtime - CAPTURE_THRESHOLD_MS) {
+-      length = i - 1;
++    if ((gint32) (evtime - data->evtime) <= CAPTURE_THRESHOLD_MS)
+       break;
+-    }
+   }
++  /* Keep the last older event, it tells where the finger was when the time span began */
++  length = i - 1;
+ 
+   if (length > 0)
+     g_array_remove_range (priv->events, 0, length);
+@@ -150,7 +151,8 @@ _phoc_gesture_swipe_calculate_velocity (PhocGestureSwipe *gesture,
+ {
+   PhocGestureSwipePrivate *priv;
+   PhocEventSequence *sequence;
+-  guint32 evtime, diff_time;
++  guint32 evtime;
++  gint32 diff_time;
+   EventData *start, *end;
+   double diff_x, diff_y;
+ 
+@@ -167,11 +169,12 @@ _phoc_gesture_swipe_calculate_velocity (PhocGestureSwipe *gesture,
+   start = &g_array_index (priv->events, EventData, 0);
+   end = &g_array_index (priv->events, EventData, priv->events->len - 1);
+ 
+-  diff_time = end->evtime - start->evtime;
++  /* A finger at rest sends no events: it was still at `start` when the time span began */
++  diff_time = MIN ((gint32) (end->evtime - start->evtime), CAPTURE_THRESHOLD_MS);
+   diff_x = end->x - start->x;
+   diff_y = end->y - start->y;
+ 
+-  if (diff_time == 0)
++  if (diff_time <= 0)
+     return;
+ 
+   /* Velocity in pixels/sec */
+-- 
+2.50.1
+

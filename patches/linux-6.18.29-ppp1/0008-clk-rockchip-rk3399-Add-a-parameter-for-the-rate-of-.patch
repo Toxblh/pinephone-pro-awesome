@@ -1,0 +1,132 @@
+From d4861f995f5f2535068d37187e0b9cdd452e1602 Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sat, 26 Dec 2026 03:37:35 +0000
+Subject: [PATCH 08/38] clk: rockchip: rk3399: Add a parameter for the rate of
+ the CCI
+
+aclk_cci_pre, the clock of the coherent interconnect between the CPU
+clusters and the memory, is critical and runs at 594 MHz all the time.
+That is twice the rate after reset. The device tree asks for a rate of
+ACLK_CCI, but this has no effect, because that clock is a gate which does
+not pass the request on.
+
+Add the parameter clk_rk3399.cci_rate to find out what a lower rate saves
+and what it costs. It can be changed at run time, so both can be measured
+without a reboot. The default 0 keeps the rate set by the boot loader.
+
+Only ever change the divider: with CLK_SET_RATE_NO_REPARENT the clock
+framework cannot move the interconnect to a PLL that has a better matching
+rate, but is reprogrammed for a display.
+---
+ drivers/clk/rockchip/clk-rk3399.c | 72 ++++++++++++++++++++++++++++++-
+ 1 file changed, 71 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/clk/rockchip/clk-rk3399.c b/drivers/clk/rockchip/clk-rk3399.c
+index 1f592d2d2..dcccdd2b9 100644
+--- a/drivers/clk/rockchip/clk-rk3399.c
++++ b/drivers/clk/rockchip/clk-rk3399.c
+@@ -4,8 +4,11 @@
+  * Author: Xing Zheng <zhengxing@rock-chips.com>
+  */
+ 
++#include <linux/clk.h>
+ #include <linux/clk-provider.h>
++#include <linux/kstrtox.h>
+ #include <linux/module.h>
++#include <linux/moduleparam.h>
+ #include <linux/io.h>
+ #include <linux/of.h>
+ #include <linux/of_address.h>
+@@ -697,7 +700,9 @@ static struct rockchip_clk_branch rk3399_clk_branches[] __initdata = {
+ 	GATE(0, "vpll_aclk_cci_src", "vpll", CLK_IGNORE_UNUSED,
+ 			RK3399_CLKGATE_CON(2), 3, GFLAGS),
+ 
+-	COMPOSITE(0, "aclk_cci_pre", mux_aclk_cci_p, CLK_IGNORE_UNUSED,
++	/* All cores access memory through the CCI: keep it on its stable PLL */
++	COMPOSITE(0, "aclk_cci_pre", mux_aclk_cci_p,
++			CLK_IGNORE_UNUSED | CLK_SET_RATE_NO_REPARENT,
+ 			RK3399_CLKSEL_CON(5), 6, 2, MFLAGS, 0, 5, DFLAGS,
+ 			RK3399_CLKGATE_CON(2), 4, GFLAGS),
+ 
+@@ -1528,6 +1533,69 @@ static const char *const rk3399_pmucru_critical_clocks[] __initconst = {
+ 	"pclk_rkpwm_pmu",
+ };
+ 
++/*
++ * The rate of the coherent interconnect (CCI-500) between the CPU clusters and
++ * the memory. The divider is 1 when the boot loader hands over, 594 MHz from
++ * the GPLL, twice the rate after reset. The CCI runs all the time, also with
++ * the CPUs idle, so a lower rate may save power. It may also cost memory
++ * bandwidth, so nothing is changed by default.
++ *
++ * ACLK_CCI cannot be used for this in the device tree: it is only a gate that
++ * does not pass a rate request on to its parent.
++ */
++#define RK3399_CCI_RATE_MIN	200000000UL
++#define RK3399_CCI_RATE_MAX	600000000UL
++
++static struct clk *rk3399_cci_clk;
++static unsigned long rk3399_cci_boot_rate;
++static unsigned long cci_rate;
++
++static int rk3399_cci_rate_set(const char *val, const struct kernel_param *kp)
++{
++	unsigned long rate;
++	int ret;
++
++	ret = kstrtoul(val, 0, &rate);
++	if (ret)
++		return ret;
++
++	if (rate && (rate < RK3399_CCI_RATE_MIN || rate > RK3399_CCI_RATE_MAX))
++		return -EINVAL;
++
++	/* The command line is parsed before the clocks exist */
++	if (rk3399_cci_clk) {
++		ret = clk_set_rate(rk3399_cci_clk, rate ?: rk3399_cci_boot_rate);
++		if (ret)
++			return ret;
++	}
++
++	cci_rate = rate;
++
++	return 0;
++}
++
++static const struct kernel_param_ops rk3399_cci_rate_ops = {
++	.set = rk3399_cci_rate_set,
++	.get = param_get_ulong,
++};
++module_param_cb(cci_rate, &rk3399_cci_rate_ops, &cci_rate, 0644);
++MODULE_PARM_DESC(cci_rate,
++		 "Highest rate of the CPU interconnect in Hz, 200000000 to 600000000 (0: as set by the boot loader)");
++
++static void __init rk3399_cci_init(void)
++{
++	struct clk *clk = __clk_lookup("aclk_cci_pre");
++
++	if (!clk)
++		return;
++
++	rk3399_cci_boot_rate = clk_get_rate(clk);
++	if (cci_rate && clk_set_rate(clk, cci_rate))
++		pr_warn("%s: could not set the CCI rate\n", __func__);
++
++	rk3399_cci_clk = clk;
++}
++
+ static void __init rk3399_clk_init(struct device_node *np)
+ {
+ 	struct rockchip_clk_provider *ctx;
+@@ -1568,6 +1636,8 @@ static void __init rk3399_clk_init(struct device_node *np)
+ 	rockchip_clk_protect_critical(rk3399_cru_critical_clocks,
+ 				      ARRAY_SIZE(rk3399_cru_critical_clocks));
+ 
++	rk3399_cci_init();
++
+ 	rockchip_register_softrst(np, 21, reg_base + RK3399_SOFTRST_CON(0),
+ 				  ROCKCHIP_SOFTRST_HIWORD_MASK);
+ 
+-- 
+2.50.1
+

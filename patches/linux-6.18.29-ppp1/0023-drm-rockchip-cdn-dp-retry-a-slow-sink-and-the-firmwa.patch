@@ -1,0 +1,442 @@
+From 34496c60b5fb77d09cb52009098e13217e6dae6b Mon Sep 17 00:00:00 2001
+From: Anton Palgunov <toxblh@gmail.com>
+Date: Sat, 26 Dec 2026 04:11:28 +0000
+Subject: [PATCH 23/38] drm/rockchip: cdn-dp: retry a slow sink and the
+ firmware from the work
+
+If a sink does not answer on AUX, the event work polls it for 5 s with
+dp->lock held. Everybody who probes the connector waits for this lock, so
+the whole user interface stops. After the 5 s the driver gives up, and only
+a new plug event starts it again: a dock which needs 6 s to boot never
+shows a picture.
+
+The wait for the firmware has a similar fault. If the root file system is
+not mounted when the driver binds, the work sleeps for 1, 2, 4, ... 64 s
+between the tries. The file is there after 10 s, but the driver sees it at
+31 s. With nothing plugged this wait has no use at all.
+
+Make the event work a delayed work and let it queue itself:
+
+ - one try to reach the sink takes 200 ms at most. The pauses between the
+   tries grow from 100 ms to 1 s, without the lock, for 10 s after the
+   event. A new event starts again from the beginning;
+ - the firmware is loaded when a sink is there, and a missing file is
+   looked for each 500 ms, for 64 s as before;
+ - dp->connected gets only the final result, so detect needs no lock;
+ - a hotplug event is sent only if something has changed for user space;
+ - suspend, unbind and remove cancel the work, and resume always queues it.
+   So far a firmware wait that ran into a suspend was never taken up again.
+---
+ drivers/gpu/drm/rockchip/cdn-dp-core.c | 210 +++++++++++++++++--------
+ drivers/gpu/drm/rockchip/cdn-dp-core.h |   7 +-
+ 2 files changed, 150 insertions(+), 67 deletions(-)
+
+diff --git a/drivers/gpu/drm/rockchip/cdn-dp-core.c b/drivers/gpu/drm/rockchip/cdn-dp-core.c
+index cfba312e0..e007a5489 100644
+--- a/drivers/gpu/drm/rockchip/cdn-dp-core.c
++++ b/drivers/gpu/drm/rockchip/cdn-dp-core.c
+@@ -48,8 +48,17 @@ static inline struct cdn_dp_device *encoder_to_dp(struct drm_encoder *encoder)
+ #define DPTX_HPD_DEL		(2 << 12)
+ #define DPTX_HPD_SEL_MASK	(3 << 28)
+ 
++/* The firmware may be on a file system that is not mounted yet */
+ #define CDN_FW_TIMEOUT_MS	(64 * 1000)
+-#define CDN_DPCD_TIMEOUT_MS	5000
++#define CDN_FW_RETRY_MS		500
++
++/* Time for one try to reach the sink, with the lock held */
++#define CDN_DPCD_TIMEOUT_MS	200
++/* Time for all tries after one plug event, and the pauses between them */
++#define CDN_SINK_TIMEOUT_MS	(10 * 1000)
++#define CDN_SINK_RETRY_MIN_MS	100
++#define CDN_SINK_RETRY_MAX_MS	1000
++
+ #define CDN_DP_FIRMWARE		"rockchip/dptx.bin"
+ MODULE_FIRMWARE(CDN_DP_FIRMWARE);
+ 
+@@ -201,6 +210,13 @@ static struct cdn_dp_port *cdn_dp_connected_port(struct cdn_dp_device *dp)
+ 	return NULL;
+ }
+ 
++/* Run the event work now, with the full time for the retries */
++static void cdn_dp_queue_event(struct cdn_dp_device *dp)
++{
++	atomic_set(&dp->sink_retries, 0);
++	mod_delayed_work(system_wq, &dp->event_work, 0);
++}
++
+ static bool cdn_dp_check_sink_connection(struct cdn_dp_device *dp)
+ {
+ 	unsigned long timeout = jiffies + msecs_to_jiffies(CDN_DPCD_TIMEOUT_MS);
+@@ -217,8 +233,9 @@ static bool cdn_dp_check_sink_connection(struct cdn_dp_device *dp)
+ 	/*
+ 	 * Attempt to read sink count, retry in case the sink may not be ready.
+ 	 *
+-	 * Sinks are *supposed* to come up within 1ms from an off state, but
+-	 * some docks need more time to power up.
++	 * Sinks are *supposed* to come up within 1ms from an off state. Some
++	 * docks need seconds to power up: for these the event work tries
++	 * again later, because the lock is held here.
+ 	 */
+ 	while (time_before(jiffies, timeout)) {
+ 		if (!extcon_get_state(port->extcon, EXTCON_DISP_DP))
+@@ -230,7 +247,7 @@ static bool cdn_dp_check_sink_connection(struct cdn_dp_device *dp)
+ 		usleep_range(5000, 10000);
+ 	}
+ 
+-	DRM_DEV_ERROR(dp->dev, "Get sink capability timed out\n");
++	DRM_DEV_DEBUG(dp->dev, "Get sink capability timed out\n");
+ 	return false;
+ }
+ 
+@@ -238,14 +255,13 @@ static enum drm_connector_status
+ cdn_dp_bridge_detect(struct drm_bridge *bridge, struct drm_connector *connector)
+ {
+ 	struct cdn_dp_device *dp = bridge_to_dp(bridge);
+-	enum drm_connector_status status = connector_status_disconnected;
+ 
+-	mutex_lock(&dp->lock);
+-	if (dp->connected)
+-		status = connector_status_connected;
+-	mutex_unlock(&dp->lock);
+-
+-	return status;
++	/*
++	 * No lock: the event work holds it while it starts the block. It
++	 * writes the final result only, and sends a hotplug event after it.
++	 */
++	return READ_ONCE(dp->connected) ? connector_status_connected :
++					  connector_status_disconnected;
+ }
+ 
+ static const struct drm_edid *
+@@ -668,8 +684,8 @@ static void cdn_dp_bridge_atomic_disable(struct drm_bridge *bridge, struct drm_a
+ 	 * 2. If re-training or re-config failed, the DP will be disabled here.
+ 	 *    run the event_work to re-connect it.
+ 	 */
+-	if (!dp->connected && cdn_dp_connected_port(dp))
+-		schedule_work(&dp->event_work);
++	if (!READ_ONCE(dp->connected) && cdn_dp_connected_port(dp))
++		cdn_dp_queue_event(dp);
+ }
+ 
+ static int cdn_dp_encoder_atomic_check(struct drm_encoder *encoder,
+@@ -854,77 +870,104 @@ static const struct drm_bridge_funcs cdn_dp_bridge_funcs = {
+ static int cdn_dp_request_firmware(struct cdn_dp_device *dp)
+ {
+ 	int ret;
+-	unsigned long timeout = jiffies + msecs_to_jiffies(CDN_FW_TIMEOUT_MS);
+-	unsigned long sleep = 1000;
+ 
+-	WARN_ON(!mutex_is_locked(&dp->lock));
++	lockdep_assert_held(&dp->lock);
+ 
+ 	if (dp->fw_loaded)
+ 		return 0;
+ 
+-	/* Drop the lock before getting the firmware to avoid blocking boot */
+-	mutex_unlock(&dp->lock);
++	ret = firmware_request_nowarn(&dp->fw, CDN_DP_FIRMWARE, dp->dev);
++	if (!ret) {
++		dp->fw_loaded = true;
++		return 0;
++	}
+ 
+-	while (time_before(jiffies, timeout)) {
+-		ret = request_firmware(&dp->fw, CDN_DP_FIRMWARE, dp->dev);
+-		if (ret == -ENOENT) {
+-			msleep(sleep);
+-			sleep *= 2;
+-			continue;
+-		} else if (ret) {
+-			DRM_DEV_ERROR(dp->dev,
+-				      "failed to request firmware: %d\n", ret);
+-			goto out;
+-		}
++	if (ret != -ENOENT) {
++		DRM_DEV_ERROR(dp->dev, "failed to request firmware: %d\n", ret);
++		return ret;
++	}
+ 
+-		dp->fw_loaded = true;
+-		ret = 0;
+-		goto out;
++	if (!dp->fw_waiting) {
++		dp->fw_waiting = true;
++		dp->fw_timeout = jiffies + msecs_to_jiffies(CDN_FW_TIMEOUT_MS);
++	} else if (time_after(jiffies, dp->fw_timeout)) {
++		dp->fw_waiting = false;
++		DRM_DEV_ERROR(dp->dev, "Timed out trying to load firmware\n");
++		return -ETIMEDOUT;
+ 	}
+ 
+-	DRM_DEV_ERROR(dp->dev, "Timed out trying to load firmware\n");
+-	ret = -ETIMEDOUT;
+-out:
+-	mutex_lock(&dp->lock);
+-	return ret;
++	return -EAGAIN;
++}
++
++/* Try again later, up to a limit. Call it with the lock held. */
++static void cdn_dp_retry_sink(struct cdn_dp_device *dp)
++{
++	unsigned int retries = atomic_fetch_inc(&dp->sink_retries);
++	unsigned int delay;
++
++	if (!retries)
++		dp->sink_timeout = jiffies + msecs_to_jiffies(CDN_SINK_TIMEOUT_MS);
++
++	if (time_after(jiffies, dp->sink_timeout)) {
++		DRM_DEV_ERROR(dp->dev, "No answer from the sink, giving up until the next event\n");
++		return;
++	}
++
++	delay = min(CDN_SINK_RETRY_MIN_MS << min(retries, 8U),
++		    CDN_SINK_RETRY_MAX_MS);
++
++	/* This does not delay the work if a new event has queued it already */
++	schedule_delayed_work(&dp->event_work, msecs_to_jiffies(delay));
+ }
+ 
+ static void cdn_dp_pd_event_work(struct work_struct *work)
+ {
+-	struct cdn_dp_device *dp = container_of(work, struct cdn_dp_device,
++	struct cdn_dp_device *dp = container_of(to_delayed_work(work),
++						struct cdn_dp_device,
+ 						event_work);
++	bool connected = false, notify = false;
+ 	int ret;
+ 
+ 	mutex_lock(&dp->lock);
+ 
+-	if (dp->suspended)
++	if (!dp->bound || dp->suspended) {
++		mutex_unlock(&dp->lock);
++		return;
++	}
++
++	/* Not connected, notify userspace to disable the block */
++	if (!cdn_dp_connected_port(dp)) {
++		DRM_DEV_DEBUG(dp->dev, "Not connected; disabling cdn\n");
++		dp->fw_waiting = false;
++		cdn_dp_disable(dp);
+ 		goto out;
++	}
+ 
+ 	ret = cdn_dp_request_firmware(dp);
+-	if (ret)
++	if (ret) {
++		if (ret == -EAGAIN)
++			schedule_delayed_work(&dp->event_work,
++					      msecs_to_jiffies(CDN_FW_RETRY_MS));
+ 		goto out;
++	}
+ 
+-	dp->connected = true;
+-
+-	/* Not connected, notify userspace to disable the block */
+-	if (!cdn_dp_connected_port(dp)) {
+-		DRM_DEV_INFO(dp->dev, "Not connected; disabling cdn\n");
+-		dp->connected = false;
+-
+-		cdn_dp_disable(dp);
+ 	/* Connected but not enabled, enable the block */
+-	} else if (!dp->active) {
+-		DRM_DEV_INFO(dp->dev, "Connected, not enabled; enabling cdn\n");
++	if (!dp->active) {
++		DRM_DEV_DEBUG(dp->dev, "Connected, not enabled; enabling cdn\n");
+ 		ret = cdn_dp_enable(dp);
+ 		if (ret) {
+-			DRM_DEV_ERROR(dp->dev, "Enabling dp failed: %d\n", ret);
+-			dp->connected = false;
++			DRM_DEV_DEBUG(dp->dev, "Enabling dp failed: %d\n", ret);
++			cdn_dp_retry_sink(dp);
++			goto out;
+ 		}
++		/* The sink may be another one now, for example after resume */
++		notify = true;
+ 
+ 	/* Enabled and connected to a dongle without a sink, notify userspace */
+ 	} else if (!cdn_dp_check_sink_connection(dp)) {
+ 		DRM_DEV_INFO(dp->dev, "Connected without sink; assert hpd\n");
+-		dp->connected = false;
++		cdn_dp_retry_sink(dp);
++		goto out;
+ 
+ 	/* Enabled and connected with a sink, re-train if requested */
+ 	} else if (!cdn_dp_check_link_status(dp)) {
+@@ -935,27 +978,43 @@ static void cdn_dp_pd_event_work(struct work_struct *work)
+ 		DRM_DEV_INFO(dp->dev, "Connected with sink; re-train link\n");
+ 		ret = cdn_dp_train_link(dp);
+ 		if (ret) {
+-			dp->connected = false;
+ 			DRM_DEV_ERROR(dp->dev, "Training link failed: %d\n", ret);
++			cdn_dp_retry_sink(dp);
+ 			goto out;
+ 		}
+ 
++		notify = true;
++
+ 		/* If training result is changed, update the video config */
+ 		if (mode->clock &&
+ 		    (rate != dp->max_rate || lanes != dp->max_lanes)) {
+ 			ret = cdn_dp_config_video(dp);
+ 			if (ret) {
+-				dp->connected = false;
+ 				DRM_DEV_ERROR(dp->dev, "Failed to configure video: %d\n", ret);
++				goto out;
+ 			}
+ 		}
+ 	}
+ 
++	connected = true;
++	atomic_set(&dp->sink_retries, 0);
++
+ out:
++	/*
++	 * A failed retry, or an IRQ_HPD with a good link, changes nothing. Do
++	 * not wake userspace for it.
++	 */
++	if (dp->connected != connected)
++		notify = true;
++	else if (!connected)
++		notify = false;
++	WRITE_ONCE(dp->connected, connected);
+ 	mutex_unlock(&dp->lock);
+-	drm_bridge_hpd_notify(&dp->bridge,
+-			      dp->connected ? connector_status_connected
+-					    : connector_status_disconnected);
++
++	if (notify)
++		drm_bridge_hpd_notify(&dp->bridge,
++				      connected ? connector_status_connected
++						: connector_status_disconnected);
+ }
+ 
+ static int cdn_dp_pd_event(struct notifier_block *nb,
+@@ -970,7 +1029,7 @@ static int cdn_dp_pd_event(struct notifier_block *nb,
+ 	 * However, we need to make a bunch of calls that might sleep in order
+ 	 * to turn on the block/phy, so use a worker instead.
+ 	 */
+-	schedule_work(&dp->event_work);
++	cdn_dp_queue_event(dp);
+ 
+ 	return NOTIFY_DONE;
+ }
+@@ -993,8 +1052,7 @@ static int cdn_dp_bind(struct device *dev, struct device *master, void *data)
+ 	dp->active = false;
+ 	dp->active_port = -1;
+ 	dp->fw_loaded = false;
+-
+-	INIT_WORK(&dp->event_work, cdn_dp_pd_event_work);
++	dp->fw_waiting = false;
+ 
+ 	encoder = &dp->encoder.encoder;
+ 
+@@ -1056,7 +1114,11 @@ static int cdn_dp_bind(struct device *dev, struct device *master, void *data)
+ 
+ 	pm_runtime_enable(dev);
+ 
+-	schedule_work(&dp->event_work);
++	mutex_lock(&dp->lock);
++	dp->bound = true;
++	mutex_unlock(&dp->lock);
++
++	cdn_dp_queue_event(dp);
+ 
+ 	return 0;
+ }
+@@ -1066,7 +1128,17 @@ static void cdn_dp_unbind(struct device *dev, struct device *master, void *data)
+ 	struct cdn_dp_device *dp = dev_get_drvdata(dev);
+ 	struct drm_encoder *encoder = &dp->encoder.encoder;
+ 
+-	cancel_work_sync(&dp->event_work);
++	/*
++	 * The extcon notifiers go away after this function, so the work can
++	 * still be queued. It does nothing while bound is not set.
++	 */
++	mutex_lock(&dp->lock);
++	cdn_dp_disable(dp);
++	dp->connected = false;
++	dp->bound = false;
++	mutex_unlock(&dp->lock);
++	cancel_delayed_work_sync(&dp->event_work);
++
+ 	encoder->funcs->destroy(encoder);
+ 
+ 	pm_runtime_disable(dev);
+@@ -1087,9 +1159,13 @@ static int cdn_dp_suspend(struct device *dev)
+ 	mutex_lock(&dp->lock);
+ 	if (dp->active)
+ 		ret = cdn_dp_disable(dp);
+-	dp->suspended = true;
++	/* The device is not resumed if its suspend fails */
++	dp->suspended = !ret;
+ 	mutex_unlock(&dp->lock);
+ 
++	if (!ret)
++		cancel_delayed_work_sync(&dp->event_work);
++
+ 	return ret;
+ }
+ 
+@@ -1099,10 +1175,10 @@ static __maybe_unused int cdn_dp_resume(struct device *dev)
+ 
+ 	mutex_lock(&dp->lock);
+ 	dp->suspended = false;
+-	if (dp->fw_loaded)
+-		schedule_work(&dp->event_work);
+ 	mutex_unlock(&dp->lock);
+ 
++	cdn_dp_queue_event(dp);
++
+ 	return 0;
+ }
+ 
+@@ -1155,6 +1231,7 @@ static int cdn_dp_probe(struct platform_device *pdev)
+ 	}
+ 
+ 	mutex_init(&dp->lock);
++	INIT_DELAYED_WORK(&dp->event_work, cdn_dp_pd_event_work);
+ 	dev_set_drvdata(dev, dp);
+ 
+ 	ret = component_add(dev, &cdn_dp_component_ops);
+@@ -1171,6 +1248,7 @@ static void cdn_dp_remove(struct platform_device *pdev)
+ 	platform_device_unregister(dp->audio_pdev);
+ 	cdn_dp_suspend(dp->dev);
+ 	component_del(&pdev->dev, &cdn_dp_component_ops);
++	cancel_delayed_work_sync(&dp->event_work);
+ }
+ 
+ static void cdn_dp_shutdown(struct platform_device *pdev)
+diff --git a/drivers/gpu/drm/rockchip/cdn-dp-core.h b/drivers/gpu/drm/rockchip/cdn-dp-core.h
+index e9c30b9fd..52edbc542 100644
+--- a/drivers/gpu/drm/rockchip/cdn-dp-core.h
++++ b/drivers/gpu/drm/rockchip/cdn-dp-core.h
+@@ -70,16 +70,21 @@ struct cdn_dp_device {
+ 	struct rockchip_encoder encoder;
+ 	struct drm_display_mode mode;
+ 	struct platform_device *audio_pdev;
+-	struct work_struct event_work;
++	struct delayed_work event_work;
++	atomic_t sink_retries;		/* tries since the last event */
++	unsigned long sink_timeout;	/* end of these tries, jiffies */
+ 
+ 	struct mutex lock;
+ 	bool connected;
+ 	bool active;
+ 	bool suspended;
++	bool bound;
+ 
+ 	const struct firmware *fw;	/* cdn dp firmware */
+ 	unsigned int fw_version;	/* cdn fw version */
+ 	bool fw_loaded;
++	bool fw_waiting;
++	unsigned long fw_timeout;	/* end of the wait, jiffies */
+ 
+ 	void __iomem *regs;
+ 	struct regmap *grf;
+-- 
+2.50.1
+
