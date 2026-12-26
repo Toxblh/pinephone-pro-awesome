@@ -19,6 +19,7 @@ parts help other phones too.
 
 What was found along the way, with numbers: [docs/findings.md](docs/findings.md).
 What else a phone could do, as Android does: [docs/ideas.md](docs/ideas.md).
+Every chip of the phone, what it can do, what drives it and what is missing: [docs/hardware](docs/hardware/README.md).
 
 ## Results
 
